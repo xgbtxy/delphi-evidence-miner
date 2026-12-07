@@ -61,6 +61,7 @@ export function loadConfig(
   let fixturePath: string | undefined;
   let waitForJudgement = parseBool(env.WAIT_FOR_JUDGEMENT, false);
   let verifyUrlsLive = parseBool(env.VERIFY_URLS_LIVE, true);
+  let submitDelayMs = parseNumber(env.SUBMIT_DELAY_MS, 0, "SUBMIT_DELAY_MS");
   let jsonOutput = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -73,10 +74,14 @@ export function loadConfig(
       mode = "markets";
     } else if (arg === "--status") {
       mode = "status";
+    } else if (arg === "--sync") {
+      mode = "sync";
     } else if (arg === "--wait") {
       waitForJudgement = true;
     } else if (arg === "--no-url-verify") {
       verifyUrlsLive = false;
+    } else if (arg === "--delay-ms" && argv[i + 1]) {
+      submitDelayMs = parseNumber(argv[++i], submitDelayMs, "--delay-ms");
     } else if (arg === "--json") {
       jsonOutput = true;
     } else if (arg === "--max-submits" && argv[i + 1]) {
@@ -97,9 +102,10 @@ export function loadConfig(
   const rawApiKey = (env.DELPHI_API_ACCESS_KEY || env.DELPHI_API_KEY || "").trim();
   const apiKey = rawApiKey && !isPlaceholderApiKey(rawApiKey) ? rawApiKey : undefined;
 
-  if (mode === "live" && !apiKey) {
+  if ((mode === "live" || mode === "sync") && !apiKey) {
+    const label = mode === "sync" ? "Sync mode (--sync)" : "Live mode (--live)";
     throw new Error(
-      "Live mode (--live) requires a valid DELPHI_API_ACCESS_KEY (or DELPHI_API_KEY). " +
+      `${label} requires a valid DELPHI_API_ACCESS_KEY (or DELPHI_API_KEY). ` +
         "Obtain one at https://api-access.delphi.fyi/ — no private key or wallet seed is ever needed.",
     );
   }
@@ -150,6 +156,7 @@ export function loadConfig(
     ),
     waitForJudgement,
     verifyUrlsLive,
+    submitDelayMs: Math.max(0, Math.floor(submitDelayMs)),
     httpTimeoutMs: Math.max(2000, parseNumber(env.HTTP_TIMEOUT_MS, 10000, "HTTP_TIMEOUT_MS")),
     filterMarketAddress,
     filterCategory,

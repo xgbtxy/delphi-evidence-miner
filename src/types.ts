@@ -181,6 +181,11 @@ export interface ExtendedSubmissionMarket extends SubmissionMarket {
     | null;
 }
 
+export interface ExtendedSubmissionMeta {
+  code?: string | null;
+  judgingEstimateSeconds?: number | null;
+}
+
 export interface SubmissionAuditRecord {
   id: string;
   idempotencyKey: string;
@@ -195,6 +200,9 @@ export interface SubmissionAuditRecord {
   mode: "dry-run" | "live";
   status: string;
   verdict?: string | null;
+  code?: string | null;
+  zeroPayReason?: string | null;
+  refunded?: boolean;
   bountyAmountBaseUnits?: string | null;
   settlementUpToBaseUnits?: string | null;
   submittedAt: string;
@@ -228,7 +236,7 @@ export interface QualificationProgress {
 }
 
 export interface MinerConfig {
-  mode: "dry-run" | "live" | "markets" | "status";
+  mode: "dry-run" | "live" | "markets" | "status" | "sync";
   apiUrl: string;
   competitionSiteUrl: string;
   apiKey?: string;
@@ -247,6 +255,7 @@ export interface MinerConfig {
   minCutoffBufferMinutes: number;
   waitForJudgement: boolean;
   verifyUrlsLive: boolean;
+  submitDelayMs: number;
   httpTimeoutMs: number;
   filterMarketAddress?: string;
   filterCategory?: string;

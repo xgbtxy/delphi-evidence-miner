@@ -22,7 +22,8 @@
     "mine:dry": "tsx src/cli.ts --dry-run",
     "mine:live": "tsx src/cli.ts --live",
     "markets": "tsx src/cli.ts --markets",
-    "status": "tsx src/cli.ts --status"
+    "status": "tsx src/cli.ts --status",
+    "sync": "tsx src/cli.ts --sync"
   },
   "keywords": [
     "gensyn",

@@ -193,4 +193,69 @@ describe("MinerStateStore conflict & dedupe guard", () => {
     expect(k1).not.toBe(k3);
     expect(k1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
   });
+
+  it("reconciles async remote statuses, verdicts, bounties, and rejection codes", () => {
+    const store = new MinerStateStore("mem.json");
+    store.recordSubmission({
+      id: "sub-async-1",
+      idempotencyKey: "ik-async-1",
+      marketAddress: MARKET_A,
+      marketQuestion: "Sample",
+      adapter: "noaa-hydrology",
+      direction: "YES",
+      factFingerprint: "fp-a",
+      links: ["https://water.noaa.gov/gauges/eadm7"],
+      notePreview: "Fact",
+      qualityScore: 0.9,
+      mode: "live",
+      status: "queued",
+      submittedAt: "2026-12-07T07:35:00Z",
+    });
+    store.recordSubmission({
+      id: "sub-async-2",
+      idempotencyKey: "ik-async-2",
+      marketAddress: MARKET_A,
+      marketQuestion: "Sample",
+      adapter: "noaa-hydrology",
+      direction: "YES",
+      factFingerprint: "fp-b",
+      links: ["https://water.noaa.gov/gauges/eadm7"],
+      notePreview: "Fact 2",
+      qualityScore: 0.9,
+      mode: "live",
+      status: "queued",
+      submittedAt: "2026-12-07T07:36:00Z",
+    });
+
+    const updated = store.reconcileRemoteSubmissions([
+      {
+        id: "sub-async-1",
+        status: "judged",
+        markets: [
+          {
+            marketAddress: MARKET_A,
+            verdict: "accepted",
+            bounty: { amount: "1250000", state: "held" },
+            settlementUpTo: "5000000",
+          },
+        ],
+      },
+      {
+        id: "sub-async-2",
+        status: "rejected",
+        code: "manipulation",
+        markets: [],
+      },
+    ]);
+
+    expect(updated).toBe(2);
+    const snap = store.getSnapshot();
+    expect(snap.history[0]?.status).toBe("judged");
+    expect(snap.history[0]?.verdict).toBe("accepted");
+    expect(snap.history[0]?.bountyAmountBaseUnits).toBe("1250000");
+    expect(snap.history[1]?.status).toBe("rejected");
+    expect(snap.history[1]?.code).toBe("manipulation");
+    expect(store.getQualificationProgress().judgedSubmissions).toBe(1);
+    expect(store.getQualificationProgress().totalBountyUsdc).toBe(1.25);
+  });
 });

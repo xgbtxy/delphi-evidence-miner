@@ -253,6 +253,65 @@ export class MinerStateStore {
     }
   }
 
+  /**
+   * Reconciles live statuses, verdicts, bounties, and refunded duplicate slots from
+   * `GET /v1/submissions` into existing local audit history records.
+   */
+  reconcileRemoteSubmissions(
+    remoteItems: Array<{
+      id: string;
+      status: string;
+      code?: string | null;
+      markets?: Array<{
+        marketAddress?: string;
+        status?: string;
+        verdict?: string | null;
+        refunded?: boolean;
+        zeroPayReason?: string | null;
+        bounty?: { amount?: string; state?: string } | null;
+        settlementUpTo?: string | null;
+      }>;
+    }>,
+  ): number {
+    let updated = 0;
+    const byId = new Map(remoteItems.map((item) => [item.id, item]));
+    for (const rec of this.state.history) {
+      const remote = byId.get(rec.id);
+      if (!remote) continue;
+      const ml =
+        remote.markets?.find(
+          (m) => m.marketAddress?.toLowerCase() === rec.marketAddress.toLowerCase(),
+        ) ?? remote.markets?.[0];
+      const nextStatus = remote.status;
+      const nextVerdict = ml?.verdict ?? rec.verdict ?? null;
+      const nextCode = remote.code ?? rec.code ?? null;
+      const nextZeroPay = ml?.zeroPayReason ?? rec.zeroPayReason ?? null;
+      const nextRefunded = ml?.refunded ?? rec.refunded ?? false;
+      const nextBounty = ml?.bounty?.amount ?? rec.bountyAmountBaseUnits ?? null;
+      const nextSettlement = ml?.settlementUpTo ?? rec.settlementUpToBaseUnits ?? null;
+
+      if (
+        rec.status !== nextStatus ||
+        rec.verdict !== nextVerdict ||
+        rec.code !== nextCode ||
+        rec.zeroPayReason !== nextZeroPay ||
+        Boolean(rec.refunded) !== Boolean(nextRefunded) ||
+        rec.bountyAmountBaseUnits !== nextBounty ||
+        rec.settlementUpToBaseUnits !== nextSettlement
+      ) {
+        rec.status = nextStatus;
+        rec.verdict = nextVerdict;
+        rec.code = nextCode;
+        rec.zeroPayReason = nextZeroPay;
+        rec.refunded = nextRefunded;
+        rec.bountyAmountBaseUnits = nextBounty;
+        rec.settlementUpToBaseUnits = nextSettlement;
+        updated += 1;
+      }
+    }
+    return updated;
+  }
+
   getQualificationProgress(): QualificationProgress {
     const liveRecords = this.state.history.filter((h) => h.mode === "live");
     const distinctSet = new Set(liveRecords.map((h) => h.marketAddress.toLowerCase()));

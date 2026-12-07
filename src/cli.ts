@@ -8,7 +8,7 @@ import {
 } from "./discovery.js";
 import { matchAdaptersForMarket } from "./sources/index.js";
 import { MinerStateStore } from "./state.js";
-import { runEvidenceMiner, type MinerRunReport } from "./submitter.js";
+import { createDelphiEvidenceClient, runEvidenceMiner, type MinerRunReport } from "./submitter.js";
 
 function formatReportText(report: MinerRunReport): string {
   const lines: string[] = [];
@@ -59,6 +59,25 @@ function formatReportText(report: MinerRunReport): string {
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   const config = loadConfig(argv);
   const stateStore = await MinerStateStore.load(config.stateFile);
+
+  if (config.mode === "sync") {
+    const client = createDelphiEvidenceClient(config);
+    const { data } = await client.listSubmissions({ limit: 50 });
+    const updated = stateStore.reconcileRemoteSubmissions(data.items as never[]);
+    await stateStore.save();
+    const progress = stateStore.getQualificationProgress();
+    if (config.jsonOutput) {
+      console.log(JSON.stringify({ updated, remoteCount: data.items.length, progress }, null, 2));
+      return;
+    }
+    console.log(`Synced ${updated} audit record(s) from ${data.items.length} remote submission(s).`);
+    console.log(
+      `Qualification: ${progress.distinctMarkets}/${progress.minDistinctMarkets} markets, ` +
+        `${progress.judgedSubmissions}/${progress.minJudgedSubmissions} judged, ` +
+        `qualified=${progress.qualified}, bounties=$${progress.totalBountyUsdc.toFixed(4)} USDC`,
+    );
+    return;
+  }
 
   if (config.mode === "status") {
     const progress = stateStore.getQualificationProgress();

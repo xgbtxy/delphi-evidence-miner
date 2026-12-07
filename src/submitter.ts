@@ -339,12 +339,18 @@ export async function runEvidenceMiner(
         idempotencyKey,
       });
 
-      const finalResult =
-        config.waitForJudgement && submitted.status !== "rejected"
-          ? (await client!.waitForSubmission(submitted.id)).data
-          : submitted;
+      let finalResult = submitted;
+      if (config.waitForJudgement && submitted.status !== "rejected") {
+        try {
+          finalResult = (await client!.waitForSubmission(submitted.id)).data;
+        } catch {
+          // Live judging can take up to judgingEstimateSeconds (~300s); preserve queued record instead of aborting batch.
+          finalResult = submitted;
+        }
+      }
 
       const marketLine = finalResult.markets[0] as ExtendedSubmissionMarket | undefined;
+      const rawFinal = finalResult as Submission & { code?: string | null };
       const audit: SubmissionAuditRecord = {
         id: finalResult.id,
         idempotencyKey,
@@ -359,6 +365,9 @@ export async function runEvidenceMiner(
         mode: "live",
         status: finalResult.status,
         verdict: marketLine?.verdict ?? null,
+        code: rawFinal.code ?? null,
+        zeroPayReason: marketLine?.zeroPayReason ?? null,
+        refunded: marketLine?.refunded ?? false,
         bountyAmountBaseUnits: marketLine?.bounty?.amount ?? null,
         settlementUpToBaseUnits: marketLine?.settlementUpTo ?? null,
         submittedAt: finalResult.createdAt || new Date().toISOString(),
@@ -381,6 +390,9 @@ export async function runEvidenceMiner(
         action: "submitted_live",
         detail: `Submitted ${finalResult.id} (status=${finalResult.status}, dir=${candidate.direction}, score=${score.total.toFixed(3)}).`,
       });
+      if (config.submitDelayMs > 0 && acceptedThisRun < remainingHourlySubmits) {
+        await new Promise((r) => setTimeout(r, config.submitDelayMs));
+      }
     } catch (err) {
       if (err instanceof TermsNotAcceptedError) {
         report.termsRequired = err.terms;
