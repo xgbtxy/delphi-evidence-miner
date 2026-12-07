@@ -1,3 +1,4 @@
+import { fetchWithTimeoutAndRetry } from "./http.js";
 import type { EvidenceCandidate, UrlCheckResult, VerificationResult } from "./types.js";
 
 export const MAX_SUBMISSION_ITEMS = 3;
@@ -80,34 +81,53 @@ export function validateSourceUrl(rawUrl: string): UrlCheckResult {
 
 export async function probeUrlReachable(
   url: string,
-  opts: { fetchFn?: typeof fetch; timeoutMs?: number } = {},
+  opts: { fetchFn?: typeof fetch; timeoutMs?: number; retries?: number; retryDelayMs?: number } = {},
 ): Promise<UrlCheckResult> {
   const syntax = validateSourceUrl(url);
   if (!syntax.valid) return syntax;
 
-  const fetchImpl = opts.fetchFn ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 8000;
+  const retries = opts.retries ?? 1;
+  const retryDelayMs = opts.retryDelayMs ?? 250;
   const headers = {
     "User-Agent": "delphi-evidence-miner/0.1.0 (+https://github.com/xgbtxy/delphi-evidence-miner)",
     Accept: "application/json, text/html, text/plain;q=0.9, */*;q=0.5",
   };
 
   try {
-    let res = await fetchImpl(url, {
-      method: "HEAD",
-      redirect: "follow",
-      headers,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let res = await fetchWithTimeoutAndRetry(
+      url,
+      {
+        method: "HEAD",
+        redirect: "follow",
+        headers,
+      },
+      {
+        fetchFn: opts.fetchFn,
+        timeoutMs,
+        retries,
+        retryDelayMs,
+        label: url,
+      },
+    );
 
     // Some government/API endpoints reject HEAD with 403/405/501; fall back to lightweight GET.
     if (res.status === 405 || res.status === 403 || res.status === 501) {
-      res = await fetchImpl(url, {
-        method: "GET",
-        redirect: "follow",
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      res = await fetchWithTimeoutAndRetry(
+        url,
+        {
+          method: "GET",
+          redirect: "follow",
+          headers,
+        },
+        {
+          fetchFn: opts.fetchFn,
+          timeoutMs,
+          retries,
+          retryDelayMs,
+          label: url,
+        },
+      );
     }
 
     const ok = res.status >= 200 && res.status < 400;
@@ -189,7 +209,7 @@ export async function verifyCandidate(
       opts.verifyUrlsLive
         ? probeUrlReachable(link, {
             fetchFn: opts.fetchFn,
-            timeoutMs: Math.min(opts.timeoutMs ?? 6000, 6000),
+            timeoutMs: Math.min(opts.timeoutMs ?? 8000, 8000),
           })
         : Promise.resolve(validateSourceUrl(link)),
     ),

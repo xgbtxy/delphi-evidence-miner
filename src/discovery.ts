@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { fetchWithTimeoutAndRetry } from "./http.js";
 import type { CompetitionMarket, MinerConfig, RankedMarket } from "./types.js";
 import type { MinerStateStore } from "./state.js";
 
@@ -25,6 +26,8 @@ export async function fetchCompetitionMarkets(opts: {
   fixturePath?: string;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
+  retries?: number;
+  retryDelayMs?: number;
 }): Promise<CompetitionMarket[]> {
   if (opts.fixturePath) {
     const raw = await readFile(opts.fixturePath, "utf8");
@@ -32,14 +35,22 @@ export async function fetchCompetitionMarkets(opts: {
   }
 
   const url = new URL("/markets.json", opts.siteUrl).toString();
-  const fetchImpl = opts.fetchFn ?? fetch;
-  const res = await fetchImpl(url, {
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "delphi-evidence-miner/0.1.0",
+  const res = await fetchWithTimeoutAndRetry(
+    url,
+    {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "delphi-evidence-miner/0.1.0",
+      },
     },
-    signal: AbortSignal.timeout(opts.timeoutMs ?? 12000),
-  });
+    {
+      fetchFn: opts.fetchFn,
+      timeoutMs: Math.max(opts.timeoutMs ?? 12_000, 12_000),
+      retries: opts.retries ?? 2,
+      retryDelayMs: opts.retryDelayMs ?? 350,
+      label: url,
+    },
+  );
 
   if (!res.ok) {
     throw new Error(`Failed to fetch ${url}: HTTP ${res.status} ${res.statusText}`);

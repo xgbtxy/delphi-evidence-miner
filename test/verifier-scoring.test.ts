@@ -83,6 +83,28 @@ describe("verifier", () => {
     expect(calls).toEqual(["HEAD", "GET"]);
   });
 
+  it("retries transient timeout during live URL reachability check", async () => {
+    let calls = 0;
+    const mockFetch: typeof fetch = async () => {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error("The operation was aborted due to timeout");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      return new Response(null, { status: 200, headers: { "content-type": "text/html" } });
+    };
+
+    const res = await probeUrlReachable("https://github.com/kubernetes/kubernetes/releases", {
+      fetchFn: mockFetch,
+      retries: 1,
+      retryDelayMs: 0,
+    });
+    expect(res.valid).toBe(true);
+    expect(res.statusCode).toBe(200);
+    expect(calls).toBe(2);
+  });
+
   it("enforces Delphi 3-item submission limit, 8000-char cap, ISO date, and anti-speculation rule", async () => {
     const good = await verifyCandidate(mkGoodCandidate(), { verifyUrlsLive: false });
     expect(good.passed).toBe(true);

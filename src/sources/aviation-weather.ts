@@ -22,18 +22,42 @@ interface OpenMeteoResponse {
   };
 }
 
-const ICAO_RE = /\(([A-Z]{4})\)|\bmetar\b.*\b([A-Z]{4})\b/i;
+interface MetNorwayResponse {
+  properties?: {
+    timeseries?: Array<{
+      time: string;
+      data?: {
+        instant?: {
+          details?: {
+            air_temperature?: number;
+          };
+        };
+      };
+    }>;
+  };
+}
+
+const ICAO_PAREN_RE = /\(([A-Z]{4})\)/;
+const ICAO_FALLBACK_RE = /\b([A-Z]{4})\b/g;
+const ICAO_STOPWORDS = new Set(["METR", "TIME", "TEMP", "NOAA", "SHOW", "WILL", "FROM", "WITH"]);
 const TEMP_C_RE = /(-?\d+(?:\.\d+)?)\s*°?\s*C\b/i;
 
 export function extractIcaoCode(market: CompetitionMarket): string | null {
-  const m = market.question.match(ICAO_RE);
-  const code = (m?.[1] ?? m?.[2])?.toUpperCase();
-  if (code && /^[A-Z]{4}$/.test(code) && code !== "METR" && code !== "TIME") {
-    return code;
+  const paren = market.question.match(ICAO_PAREN_RE)?.[1];
+  if (paren && !ICAO_STOPWORDS.has(paren)) {
+    return paren;
   }
   for (const s of market.dataSources) {
     const qm = s.match(/ids=([a-z]{4})/i);
     if (qm?.[1]) return qm[1].toUpperCase();
+  }
+  if (/\bmetar\b/i.test(market.question)) {
+    for (const m of market.question.matchAll(ICAO_FALLBACK_RE)) {
+      const code = m[1];
+      if (code && !ICAO_STOPWORDS.has(code)) {
+        return code;
+      }
+    }
   }
   return null;
 }
@@ -74,27 +98,56 @@ export async function mineAviationWeatherEvidence(
   // Pull NWP hourly temperature forecast at station coordinates for target 12:00 UTC if coordinates are present
   const targetDate = extractTargetDateIso(market.question);
   let forecastTempC: number | undefined;
-  let openMeteoUrl: string | undefined;
+  let forecastSourceUrl: string | undefined;
+  let forecastProviderLabel = "Open-Meteo NWP";
 
   if (typeof latest.lat === "number" && typeof latest.lon === "number" && targetDate) {
-    openMeteoUrl =
+    const openMeteoUrl =
       `https://api.open-meteo.com/v1/forecast?latitude=${latest.lat.toFixed(4)}&longitude=${latest.lon.toFixed(4)}` +
       `&hourly=temperature_2m&timezone=UTC&forecast_days=5`;
     try {
       const omRes = await ctx.fetchFn(openMeteoUrl, {
         headers: { Accept: "application/json", "User-Agent": "delphi-evidence-miner/0.1.0" },
-        signal: AbortSignal.timeout(ctx.timeoutMs),
+        signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 4500)),
       });
       if (omRes.ok) {
         const om = (await omRes.json()) as OpenMeteoResponse;
         const targetStamp = `${targetDate}T12:00`;
         const idx = om.hourly?.time.findIndex((t) => t === targetStamp) ?? -1;
-        if (idx >= 0) {
-          forecastTempC = om.hourly?.temperature_2m[idx];
+        if (idx >= 0 && typeof om.hourly?.temperature_2m[idx] === "number") {
+          forecastTempC = om.hourly.temperature_2m[idx];
+          forecastSourceUrl = openMeteoUrl;
+          forecastProviderLabel = "Open-Meteo NWP ensemble gridpoint";
         }
       }
     } catch {
-      openMeteoUrl = undefined;
+      // Fall back to official MET Norway Locationforecast NWP API below
+    }
+
+    if (forecastTempC === undefined) {
+      const metNoUrl = `https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${latest.lat.toFixed(4)}&lon=${latest.lon.toFixed(4)}`;
+      try {
+        const metRes = await ctx.fetchFn(metNoUrl, {
+          headers: {
+            Accept: "application/json",
+            "User-Agent": "delphi-evidence-miner/0.1.0 (+https://github.com/xgbtxy/delphi-evidence-miner)",
+          },
+          signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 5500)),
+        });
+        if (metRes.ok) {
+          const met = (await metRes.json()) as MetNorwayResponse;
+          const targetStamp = `${targetDate}T12:00:00Z`;
+          const row = met.properties?.timeseries?.find((entry) => entry.time === targetStamp);
+          const airTemp = row?.data?.instant?.details?.air_temperature;
+          if (typeof airTemp === "number" && Number.isFinite(airTemp)) {
+            forecastTempC = airTemp;
+            forecastSourceUrl = metNoUrl;
+            forecastProviderLabel = "MET Norway Locationforecast 2.0 NWP";
+          }
+        }
+      } catch {
+        // Proceed with METAR observation only if both NWP APIs are unreachable
+      }
     }
   }
 
@@ -135,20 +188,20 @@ export async function mineAviationWeatherEvidence(
       sourceUrl: metarUrl,
     });
   }
-  if (forecastTempC !== undefined && openMeteoUrl && targetDate) {
+  if (forecastTempC !== undefined && forecastSourceUrl && targetDate) {
     dataPoints.push({
-      label: `Open-Meteo NWP forecast for ${icao} at ${targetDate} 12:00 UTC`,
+      label: `${forecastProviderLabel} forecast for ${icao} at ${targetDate} 12:00 UTC`,
       value: forecastTempC,
       unit: "°C",
       threshold: thresholdC,
       observedAt: new Date(ctx.nowMs).toISOString(),
-      sourceUrl: openMeteoUrl,
+      sourceUrl: forecastSourceUrl,
     });
   }
 
   const fcstSentence =
     forecastTempC !== undefined && targetDate
-      ? ` Open-Meteo NWP ensemble gridpoint at station coordinates (${latest.lat?.toFixed(2)}, ${latest.lon?.toFixed(2)}) forecasts ${forecastTempC.toFixed(1)}°C for ${targetDate} 12:00 UTC` +
+      ? ` ${forecastProviderLabel} at station coordinates (${latest.lat?.toFixed(2)}, ${latest.lon?.toFixed(2)}) forecasts ${forecastTempC.toFixed(1)}°C for ${targetDate} 12:00 UTC` +
         (thresholdC !== undefined ? ` (threshold: ${thresholdC}°C).` : ".")
       : "";
 
@@ -163,7 +216,7 @@ export async function mineAviationWeatherEvidence(
     (latest.rawOb ? ` (raw: "${latest.rawOb.slice(0, 120)}").` : ".") +
     fcstSentence;
 
-  const links = openMeteoUrl ? [metarUrl, openMeteoUrl] : [metarUrl];
+  const links = forecastSourceUrl ? [metarUrl, forecastSourceUrl] : [metarUrl];
   const factFingerprint = computeFactFingerprint({
     marketAddress: market.address,
     direction,

@@ -10,6 +10,7 @@ import {
   fetchCompetitionMarkets,
   rankMarkets,
 } from "./discovery.js";
+import { createRetryingFetch } from "./http.js";
 import { scoreEvidenceCandidate } from "./scoring.js";
 import { matchAdaptersForMarket, mineEvidenceForMarket } from "./sources/index.js";
 import { buildIdempotencyKey, MinerStateStore } from "./state.js";
@@ -84,13 +85,21 @@ export function createDelphiEvidenceClient(
   if (!config.apiKey) {
     throw new Error("Cannot create EvidenceClient without apiKey.");
   }
+  const effectiveFetch =
+    fetchFn ??
+    createRetryingFetch(fetch, {
+      timeoutMs: Math.max(config.httpTimeoutMs, 15_000),
+      retries: 2,
+      retryDelayMs: 400,
+      retryIdempotentPost: true,
+    });
   return new EvidenceClient({
     baseUrl: config.apiUrl,
     apiKey: config.apiKey,
     agentId: config.agentId,
     agentHarness: config.agentHarness,
     agentModel: config.agentModel,
-    fetch: fetchFn,
+    fetch: effectiveFetch,
   });
 }
 
@@ -150,7 +159,7 @@ export async function runEvidenceMiner(
   let remainingHourlySubmits = config.maxSubmissionsPerRun;
 
   if (config.mode === "live") {
-    client = deps.client ?? createDelphiEvidenceClient(config, fetchFn);
+    client = deps.client ?? createDelphiEvidenceClient(config, deps.fetchFn);
 
     // 1. Check account limits & standing circuit-breakers
     const { data: rawLimits } = await client.getLimits();
@@ -197,17 +206,21 @@ export async function runEvidenceMiner(
   }
 
   // Evaluate top-ranked markets (prioritizing those with specialized real-time adapters first)
-  const scanBudget = Math.min(rankedMarkets.length, Math.max(config.maxSubmissionsPerRun * 4, 15));
+  const prioritizedMarkets = [
+    ...rankedMarkets.filter((r) => r.matchedAdapters.some((a) => a !== "primary-datasource")),
+    ...rankedMarkets.filter((r) => !r.matchedAdapters.some((a) => a !== "primary-datasource")),
+  ];
+  const scanBudget = Math.min(prioritizedMarkets.length, Math.max(config.maxSubmissionsPerRun * 4, 15));
   let acceptedThisRun = 0;
 
   for (let i = 0; i < scanBudget && acceptedThisRun < remainingHourlySubmits; i++) {
-    const ranked = rankedMarkets[i]!;
+    const ranked = prioritizedMarkets[i]!;
     report.evaluatedCount += 1;
 
     const candidate = deps.mineFn
       ? await deps.mineFn(ranked.market)
       : await mineEvidenceForMarket(ranked.market, {
-          fetchFn,
+          fetchFn: deps.fetchFn,
           timeoutMs: config.httpTimeoutMs,
           nowMs,
         });

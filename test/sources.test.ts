@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { extractIcaoCode } from "../src/sources/aviation-weather.js";
 import { mineEvidenceForMarket } from "../src/sources/index.js";
 import type { CompetitionMarket } from "../src/types.js";
 
@@ -316,5 +317,99 @@ describe("multi-source evidence adapters", () => {
     expect(cand?.adapter).toBe("primary-datasource-wiki");
     expect(cand?.direction).toBe("YES");
     expect(cand?.note).toContain("7,276,120");
+  });
+
+  it("extracts parenthesized ICAO code without matching lowercase words and falls back to MET Norway when Open-Meteo stalls", async () => {
+    const market: CompetitionMarket = {
+      address: "0x64f61950532853d162d36b640098eaabaf750497",
+      question: "Will the 12:00 UTC METAR for Warsaw Chopin (EPWA) on Dec 9, 2026 show temperature above 0°C, per aviationweather.gov?",
+      category: "weather_energy_crops",
+      status: "open",
+      odds: { yes: 0.483, no: 0.517 },
+      evidenceCutoffAt: "2026-12-08T12:00:00Z",
+      dataSources: ["https://aviationweather.gov/metar/data"],
+    };
+
+    expect(extractIcaoCode(market)).toBe("EPWA");
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("aviationweather.gov")) {
+        expect(url).toContain("ids=EPWA");
+        return jsonResponse([
+          {
+            icaoId: "EPWA",
+            reportTime: "2026-12-07T15:30:00.000Z",
+            temp: 0,
+            dewp: 0,
+            wxString: "BR",
+            rawOb: "METAR EPWA 071530Z 26007KT 5000 BR OVC002 00/00 Q1034",
+            lat: 52.163,
+            lon: 20.961,
+          },
+        ]);
+      }
+      if (url.includes("open-meteo.com")) {
+        const err = new Error("The operation was aborted due to timeout");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      if (url.includes("api.met.no")) {
+        return jsonResponse({
+          properties: {
+            timeseries: [
+              {
+                time: "2026-12-09T12:00:00Z",
+                data: { instant: { details: { air_temperature: -0.2 } } },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const cand = await mineEvidenceForMarket(market, { fetchFn: mockFetch, nowMs: NOW });
+    expect(cand).not.toBeNull();
+    expect(cand?.adapter).toBe("aviation-weather");
+    expect(cand?.direction).toBe("NO");
+    expect(cand?.note).toContain("MET Norway Locationforecast 2.0 NWP");
+    expect(cand?.note).toContain("-0.2°C");
+  });
+
+  it("handles GitHub prerelease targets and computes release cadence without false negatives", async () => {
+    const market: CompetitionMarket = {
+      address: "0x22776b52a93a908defa2ef7f106e6aca839372a9",
+      question: "Will Kubernetes v1.38.0-rc.1 be published as a GitHub release by Dec 10, 2026 06:00 UTC?",
+      category: "releases_standards",
+      status: "open",
+      odds: { yes: 0.778, no: 0.222 },
+      evidenceCutoffAt: "2026-12-09T06:00:00Z",
+      dataSources: ["https://github.com/kubernetes/kubernetes/releases"],
+    };
+
+    const mockFetch: typeof fetch = async () =>
+      jsonResponse([
+        {
+          tag_name: "v1.38.0-rc.0",
+          published_at: "2026-12-04T16:19:04Z",
+          html_url: "https://github.com/kubernetes/kubernetes/releases/tag/v1.38.0-rc.0",
+          prerelease: true,
+          draft: false,
+        },
+        {
+          tag_name: "v1.37.3",
+          published_at: "2026-11-25T14:55:41Z",
+          html_url: "https://github.com/kubernetes/kubernetes/releases/tag/v1.37.3",
+          prerelease: false,
+          draft: false,
+        },
+      ]);
+
+    const cand = await mineEvidenceForMarket(market, { fetchFn: mockFetch, nowMs: NOW });
+    expect(cand).not.toBeNull();
+    expect(cand?.note).toContain("v1.38.0-rc.0");
+    expect(cand?.note).toContain("Target v1.38.0-rc.1");
+    expect(cand?.direction).toBe("NEUTRAL");
   });
 });

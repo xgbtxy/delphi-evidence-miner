@@ -233,6 +233,24 @@ async function mineGoRelease(
   };
 }
 
+export function parsePrerelease(raw: string): { stage: string; num: number } | null {
+  const m = raw.match(/\d+\.\d+\.\d+-(alpha|beta|rc)\.(\d+)/i);
+  if (!m?.[1] || !m[2]) return null;
+  return { stage: m[1].toLowerCase(), num: Number(m[2]) };
+}
+
+function comparePrerelease(
+  a: { stage: string; num: number } | null,
+  b: { stage: string; num: number } | null,
+): number {
+  const rank = (p: { stage: string; num: number } | null): number => {
+    if (!p) return 1_000_000; // stable release > any prerelease
+    const base = p.stage === "rc" ? 30_000 : p.stage === "beta" ? 20_000 : 10_000;
+    return base + p.num;
+  };
+  return rank(a) - rank(b);
+}
+
 async function mineGitHubRelease(
   market: CompetitionMarket,
   ctx: SourceAdapterContext,
@@ -241,6 +259,7 @@ async function mineGitHubRelease(
   const repoMatch = combined.match(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/releases/i);
   const targetVer = parseSemver(market.question);
   if (!repoMatch?.[1] || !targetVer) return null;
+  const targetPre = parsePrerelease(market.question);
 
   const repo = repoMatch[1];
   const apiUrl = `https://api.github.com/repos/${repo}/releases?per_page=15`;
@@ -257,41 +276,107 @@ async function mineGitHubRelease(
   const rows = (await res.json()) as GitHubReleaseRow[];
   if (!Array.isArray(rows) || rows.length === 0) return null;
 
-  const stable = rows
-    .filter((r) => !r.draft && !r.prerelease)
-    .map((r) => ({ row: r, semver: parseSemver(r.tag_name) }))
-    .filter((x): x is { row: GitHubReleaseRow; semver: [number, number, number] } => x.semver !== null);
-  if (stable.length === 0) return null;
+  const eligible = rows
+    .filter((r) => !r.draft && (targetPre !== null || !r.prerelease))
+    .map((r) => ({ row: r, semver: parseSemver(r.tag_name), pre: parsePrerelease(r.tag_name) }))
+    .filter(
+      (x): x is { row: GitHubReleaseRow; semver: [number, number, number]; pre: { stage: string; num: number } | null } =>
+        x.semver !== null,
+    );
+  if (eligible.length === 0) return null;
 
-  const sameMinor = stable.filter((x) => x.semver[0] === targetVer[0] && x.semver[1] === targetVer[1]);
-  const pool = sameMinor.length > 0 ? sameMinor : stable;
-  const matching = pool.find((x) => compareSemver(x.semver, targetVer) >= 0);
+  const sameMinor = eligible.filter((x) => x.semver[0] === targetVer[0] && x.semver[1] === targetVer[1]);
+  const pool = sameMinor.length > 0 ? sameMinor : eligible;
+  const matching = pool.find((x) => {
+    const cmp = compareSemver(x.semver, targetVer);
+    if (cmp > 0) return true;
+    if (cmp < 0) return false;
+    return comparePrerelease(x.pre, targetPre) >= 0;
+  });
   const latest = pool[0]!;
+
+  // Compute recent same-minor release cadence when multiple historical releases exist
+  let avgIntervalDays: number | undefined;
+  if (sameMinor.length >= 2) {
+    const diffs: number[] = [];
+    for (let i = 0; i < Math.min(4, sameMinor.length - 1); i++) {
+      const d1 = sameMinor[i]!.row.published_at ? Date.parse(sameMinor[i]!.row.published_at!) : NaN;
+      const d2 = sameMinor[i + 1]!.row.published_at ? Date.parse(sameMinor[i + 1]!.row.published_at!) : NaN;
+      if (Number.isFinite(d1) && Number.isFinite(d2) && d1 > d2) {
+        diffs.push((d1 - d2) / 86_400_000);
+      }
+    }
+    if (diffs.length > 0) {
+      avgIntervalDays = Number((diffs.reduce((s, d) => s + d, 0) / diffs.length).toFixed(1));
+    }
+  }
 
   const nowIso = new Date(ctx.nowMs).toISOString();
   const factDate = nowIso.slice(0, 10);
-  const targetLabel = `v${targetVer.join(".")}`;
+  const targetLabel = `v${targetVer.join(".")}${targetPre ? `-${targetPre.stage}.${targetPre.num}` : ""}`;
   const daysSinceLatest = latest.row.published_at
     ? Number(Math.max(0, (ctx.nowMs - Date.parse(latest.row.published_at)) / 86_400_000).toFixed(1))
     : undefined;
 
-  const direction: EvidenceDirection = matching ? "YES" : "NO";
-  const impliedYesProbability = matching ? 0.98 : 0.38;
-  const confidence = matching ? 0.98 : 0.72;
+  const direction: EvidenceDirection = matching ? "YES" : targetPre ? "NEUTRAL" : "NO";
+  const impliedYesProbability = matching
+    ? 0.98
+    : targetPre
+      ? 0.5
+      : avgIntervalDays !== undefined && daysSinceLatest !== undefined && daysSinceLatest < avgIntervalDays * 0.55
+        ? 0.24
+        : 0.38;
+  const confidence = matching
+    ? 0.98
+    : avgIntervalDays !== undefined && daysSinceLatest !== undefined && daysSinceLatest < avgIntervalDays * 0.55
+      ? 0.82
+      : 0.72;
 
+  const releaseKind = targetPre ? "release/prerelease" : "stable release";
   const summary = matching
     ? `GitHub ${repo} published ${matching.row.tag_name} on ${matching.row.published_at ?? factDate}, satisfying ${targetLabel}.`
-    : `GitHub ${repo} latest stable release is ${latest.row.tag_name} (${latest.row.published_at ?? "unknown date"}); ${targetLabel} is not yet published.`;
+    : `GitHub ${repo} latest ${releaseKind} is ${latest.row.tag_name} (${latest.row.published_at ?? "unknown date"}); ${targetLabel} is not yet published.`;
 
   const note =
-    `As of ${factDate} (${nowIso}): Official GitHub Releases API for ${repo} shows latest stable release ` +
+    `As of ${factDate} (${nowIso}): Official GitHub Releases API for ${repo} shows latest ${releaseKind} ` +
     `${latest.row.tag_name} published at ${latest.row.published_at ?? "unknown"}` +
     (daysSinceLatest !== undefined ? ` (${daysSinceLatest} days ago).` : ".") +
-    ` Target ${targetLabel} is ${matching ? `ALREADY PUBLISHED (${matching.row.tag_name})` : "not yet present in releases"}.`;
+    ` Target ${targetLabel} is ${matching ? `ALREADY PUBLISHED (${matching.row.tag_name})` : "not yet present in releases"}.` +
+    (avgIntervalDays !== undefined
+      ? ` Recent v${targetVer[0]}.${targetVer[1]}.x releases averaged ${avgIntervalDays} days between tags.`
+      : "");
 
   const links = [matching?.row.html_url ?? latest.row.html_url ?? htmlUrl, htmlUrl].filter(
     (v, idx, arr) => arr.indexOf(v) === idx,
   );
+
+  const dataPoints: QuantDataPoint[] = [
+    {
+      label: `Latest GitHub release for ${repo}`,
+      value: latest.row.tag_name,
+      threshold: targetLabel,
+      observedAt: latest.row.published_at ?? nowIso,
+      sourceUrl: htmlUrl,
+    },
+  ];
+  if (daysSinceLatest !== undefined) {
+    dataPoints.push({
+      label: `Days elapsed since ${latest.row.tag_name}`,
+      value: daysSinceLatest,
+      unit: "days",
+      observedAt: nowIso,
+      sourceUrl: htmlUrl,
+    });
+  }
+  if (avgIntervalDays !== undefined) {
+    dataPoints.push({
+      label: `Recent ${repo} v${targetVer[0]}.${targetVer[1]}.x release cadence`,
+      value: avgIntervalDays,
+      unit: "days",
+      observedAt: nowIso,
+      sourceUrl: htmlUrl,
+    });
+  }
 
   return {
     marketAddress: market.address,
@@ -303,15 +388,7 @@ async function mineGitHubRelease(
     summary,
     note,
     links,
-    dataPoints: [
-      {
-        label: `Latest GitHub release for ${repo}`,
-        value: latest.row.tag_name,
-        threshold: targetLabel,
-        observedAt: latest.row.published_at ?? nowIso,
-        sourceUrl: htmlUrl,
-      },
-    ],
+    dataPoints,
     sourceAuthority: "primary_official",
     confidence,
     impliedYesProbability,

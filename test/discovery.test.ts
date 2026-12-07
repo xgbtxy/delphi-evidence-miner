@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   baseUnitsToUsdc,
   computeUncertaintyLeverage,
+  fetchCompetitionMarkets,
   filterEligibleMarkets,
   rankMarkets,
 } from "../src/discovery.js";
@@ -121,5 +122,32 @@ describe("discovery", () => {
     expect(ranked[0]?.market.address).toBe(mFreshSpecialized.address);
     expect(ranked[1]?.market.address).toBe(mAlready.address);
     expect(ranked[2]?.market.address).toBe(mGenericLowPot.address);
+  });
+
+  it("retries transient timeout/network failures in fetchCompetitionMarkets", async () => {
+    let attempts = 0;
+    const flakyFetch: typeof fetch = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error("The operation was aborted due to timeout");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      return new Response(JSON.stringify([mkMarket()]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const markets = await fetchCompetitionMarkets({
+      siteUrl: "https://competition.delphi.fyi",
+      fetchFn: flakyFetch,
+      timeoutMs: 2000,
+      retries: 2,
+      retryDelayMs: 0,
+    });
+
+    expect(attempts).toBe(2);
+    expect(markets).toHaveLength(1);
   });
 });

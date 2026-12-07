@@ -1,3 +1,4 @@
+import { createRetryingFetch, withDeadline } from "../http.js";
 import type { CompetitionMarket, EvidenceCandidate } from "../types.js";
 import {
   matchesAviationWeather,
@@ -78,13 +79,26 @@ export async function mineEvidenceForMarket(
   market: CompetitionMarket,
   ctx: Partial<SourceAdapterContext> = {},
 ): Promise<EvidenceCandidate | null> {
+  const timeoutMs = ctx.timeoutMs ?? 10_000;
+  const baseFetch = ctx.fetchFn ?? fetch;
+  // When using the default live fetch, apply a lightweight 1-retry guard for transient connect blips.
+  const effectiveFetch = ctx.fetchFn
+    ? baseFetch
+    : createRetryingFetch(baseFetch, {
+        timeoutMs: Math.min(timeoutMs, 8_000),
+        retries: 1,
+        retryDelayMs: 250,
+        retryIdempotentPost: false,
+      });
+
   const fullCtx: SourceAdapterContext = {
-    fetchFn: ctx.fetchFn ?? fetch,
-    timeoutMs: ctx.timeoutMs ?? 10_000,
+    fetchFn: effectiveFetch,
+    timeoutMs,
     nowMs: ctx.nowMs ?? Date.now(),
   };
 
   let ranSpecialized = false;
+  const perAdapterDeadlineMs = Math.max(timeoutMs + 2_000, 12_000);
   for (const adapter of SOURCE_ADAPTERS) {
     if (!adapter.matches(market)) continue;
     if (adapter.name === "primary-datasource" && ranSpecialized) {
@@ -95,7 +109,11 @@ export async function mineEvidenceForMarket(
       ranSpecialized = true;
     }
     try {
-      const candidate = await adapter.mine(market, fullCtx);
+      const candidate = await withDeadline(
+        adapter.mine(market, fullCtx),
+        perAdapterDeadlineMs,
+        `adapter:${adapter.name}`,
+      );
       if (candidate) return candidate;
     } catch {
       // Upstream timeout or parse error: continue safely to next eligible adapter.
