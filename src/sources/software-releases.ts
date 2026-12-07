@@ -1,0 +1,343 @@
+import { computeFactFingerprint } from "../state.js";
+import type { CompetitionMarket, EvidenceCandidate, EvidenceDirection, QuantDataPoint } from "../types.js";
+import type { SourceAdapterContext } from "./noaa-hydrology.js";
+
+interface NodeReleaseRow {
+  version: string;
+  date: string;
+  lts?: string | false;
+}
+
+interface GoReleaseRow {
+  version: string;
+  stable: boolean;
+}
+
+interface GitHubReleaseRow {
+  tag_name: string;
+  name?: string;
+  published_at?: string;
+  html_url?: string;
+  prerelease?: boolean;
+  draft?: boolean;
+}
+
+export function parseSemver(raw: string): [number, number, number] | null {
+  const m = raw.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m?.[1] || !m[2] || !m[3]) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+export function compareSemver(a: [number, number, number], b: [number, number, number]): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+export function matchesSoftwareReleases(market: CompetitionMarket): boolean {
+  const combined = `${market.question} ${market.dataSources.join(" ")}`.toLowerCase();
+  return (
+    market.category === "releases_standards" ||
+    combined.includes("nodejs.org/dist/index.json") ||
+    combined.includes("go.dev/doc/devel/release") ||
+    combined.includes("github.com/") && combined.includes("/releases")
+  );
+}
+
+async function mineNodeRelease(
+  market: CompetitionMarket,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const targetVer = parseSemver(market.question);
+  if (!targetVer) return null;
+  const url = "https://nodejs.org/dist/index.json";
+  const res = await ctx.fetchFn(url, {
+    headers: { Accept: "application/json", "User-Agent": "delphi-evidence-miner/0.1.0" },
+    signal: AbortSignal.timeout(ctx.timeoutMs),
+  });
+  if (!res.ok) return null;
+  const releases = (await res.json()) as NodeReleaseRow[];
+  if (!Array.isArray(releases) || releases.length === 0) return null;
+
+  const sameMajor = releases
+    .map((r) => ({ row: r, semver: parseSemver(r.version) }))
+    .filter((x): x is { row: NodeReleaseRow; semver: [number, number, number] } =>
+      x.semver !== null && x.semver[0] === targetVer[0] && !x.row.version.includes("alpha") && !x.row.version.includes("rc"),
+    );
+
+  const matching = sameMajor.find((x) => compareSemver(x.semver, targetVer) >= 0);
+  const latest = sameMajor[0];
+  if (!latest) return null;
+
+  const nowIso = new Date(ctx.nowMs).toISOString();
+  const factDate = nowIso.slice(0, 10);
+  const targetLabel = `v${targetVer.join(".")}`;
+
+  // Calculate historical cadence between consecutive minor/patch releases in this major line
+  let avgIntervalDays: number | undefined;
+  if (sameMajor.length >= 3) {
+    const diffs: number[] = [];
+    for (let i = 0; i < Math.min(4, sameMajor.length - 1); i++) {
+      const d1 = Date.parse(sameMajor[i]!.row.date);
+      const d2 = Date.parse(sameMajor[i + 1]!.row.date);
+      if (Number.isFinite(d1) && Number.isFinite(d2) && d1 > d2) {
+        diffs.push((d1 - d2) / 86_400_000);
+      }
+    }
+    if (diffs.length > 0) {
+      avgIntervalDays = Number((diffs.reduce((s, d) => s + d, 0) / diffs.length).toFixed(1));
+    }
+  }
+
+  const daysSinceLatest = Number(
+    Math.max(0, (ctx.nowMs - Date.parse(latest.row.date)) / 86_400_000).toFixed(1),
+  );
+  const direction: EvidenceDirection = matching ? "YES" : daysSinceLatest < 6 ? "NO" : "NEUTRAL";
+  const impliedYesProbability = matching ? 0.98 : avgIntervalDays && daysSinceLatest >= avgIntervalDays * 0.75 ? 0.65 : 0.35;
+  const confidence = matching ? 0.98 : 0.74;
+
+  const dataPoints: QuantDataPoint[] = [
+    {
+      label: `Latest Node.js v${targetVer[0]}.x release in dist/index.json`,
+      value: latest.row.version,
+      observedAt: `${latest.row.date}T00:00:00Z`,
+      threshold: targetLabel,
+      sourceUrl: url,
+    },
+    {
+      label: "Days elapsed since latest v" + targetVer[0] + ".x release",
+      value: daysSinceLatest,
+      unit: "days",
+      observedAt: nowIso,
+      sourceUrl: url,
+    },
+  ];
+  if (avgIntervalDays !== undefined) {
+    dataPoints.push({
+      label: `Recent Node.js v${targetVer[0]}.x average release cadence`,
+      value: avgIntervalDays,
+      unit: "days",
+      observedAt: nowIso,
+      sourceUrl: url,
+    });
+  }
+
+  const summary = matching
+    ? `nodejs.org/dist/index.json lists ${matching.row.version} released ${matching.row.date}, meeting target ${targetLabel}.`
+    : `nodejs.org/dist/index.json latest v${targetVer[0]}.x release is ${latest.row.version} (${latest.row.date}, ${daysSinceLatest}d ago); ${targetLabel} is not yet listed.`;
+
+  const note =
+    `As of ${factDate} (${nowIso}): Official Node.js release index (nodejs.org/dist/index.json) shows latest v${targetVer[0]}.x release ` +
+    `${latest.row.version} dated ${latest.row.date} (${daysSinceLatest} days ago). ` +
+    (matching
+      ? `Target version ${matching.row.version} (>= ${targetLabel}) is ALREADY published with date ${matching.row.date}.`
+      : `Target ${targetLabel} is not yet published.` +
+        (avgIntervalDays !== undefined
+          ? ` Recent v${targetVer[0]}.x releases averaged ${avgIntervalDays} days between tags.`
+          : ""));
+
+  const links = [url, "https://github.com/nodejs/node/releases"];
+  return {
+    marketAddress: market.address,
+    marketQuestion: market.question,
+    adapter: "software-releases",
+    direction,
+    observedAt: nowIso,
+    factDate,
+    summary,
+    note,
+    links,
+    dataPoints,
+    sourceAuthority: "primary_official",
+    confidence,
+    impliedYesProbability,
+    factFingerprint: computeFactFingerprint({
+      marketAddress: market.address,
+      direction,
+      factDate,
+      summary,
+      links,
+    }),
+  };
+}
+
+async function mineGoRelease(
+  market: CompetitionMarket,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const targetVer = parseSemver(market.question);
+  if (!targetVer) return null;
+  const apiUrl = "https://go.dev/dl/?mode=json";
+  const docUrl = "https://go.dev/doc/devel/release";
+  const res = await ctx.fetchFn(apiUrl, {
+    headers: { Accept: "application/json", "User-Agent": "delphi-evidence-miner/0.1.0" },
+    signal: AbortSignal.timeout(ctx.timeoutMs),
+  });
+  if (!res.ok) return null;
+  const rows = (await res.json()) as GoReleaseRow[];
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+
+  const sameMinor = rows
+    .map((r) => ({ row: r, semver: parseSemver(r.version) }))
+    .filter((x): x is { row: GoReleaseRow; semver: [number, number, number] } =>
+      x.semver !== null && x.semver[0] === targetVer[0] && x.semver[1] === targetVer[1],
+    );
+  const matching = sameMinor.find((x) => compareSemver(x.semver, targetVer) >= 0);
+  const latest = sameMinor[0] ?? { row: rows[0]!, semver: parseSemver(rows[0]!.version) };
+
+  const nowIso = new Date(ctx.nowMs).toISOString();
+  const factDate = nowIso.slice(0, 10);
+  const targetLabel = `go${targetVer.join(".")}`;
+  const direction: EvidenceDirection = matching ? "YES" : "NO";
+  const impliedYesProbability = matching ? 0.98 : 0.42;
+  const confidence = matching ? 0.98 : 0.72;
+
+  const summary = matching
+    ? `go.dev/dl/?mode=json lists ${matching.row.version} as a published stable release, meeting ${targetLabel}.`
+    : `go.dev/dl/?mode=json latest listed release on the go${targetVer[0]}.${targetVer[1]} branch is ${latest.row.version}; ${targetLabel} is not yet published.`;
+
+  const note =
+    `As of ${factDate} (${nowIso}): Official Go download manifest (go.dev/dl/?mode=json) reports latest stable release ` +
+    `${latest.row.version} (stable=${String(latest.row.stable)}). Target ${targetLabel} is ${matching ? "PUBLISHED" : "not yet listed"}.`;
+
+  const links = [apiUrl, docUrl];
+  return {
+    marketAddress: market.address,
+    marketQuestion: market.question,
+    adapter: "software-releases",
+    direction,
+    observedAt: nowIso,
+    factDate,
+    summary,
+    note,
+    links,
+    dataPoints: [
+      {
+        label: "Latest Go release in go.dev/dl/?mode=json",
+        value: latest.row.version,
+        threshold: targetLabel,
+        observedAt: nowIso,
+        sourceUrl: apiUrl,
+      },
+    ],
+    sourceAuthority: "primary_official",
+    confidence,
+    impliedYesProbability,
+    factFingerprint: computeFactFingerprint({
+      marketAddress: market.address,
+      direction,
+      factDate,
+      summary,
+      links,
+    }),
+  };
+}
+
+async function mineGitHubRelease(
+  market: CompetitionMarket,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const combined = `${market.question} ${market.dataSources.join(" ")}`;
+  const repoMatch = combined.match(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/releases/i);
+  const targetVer = parseSemver(market.question);
+  if (!repoMatch?.[1] || !targetVer) return null;
+
+  const repo = repoMatch[1];
+  const apiUrl = `https://api.github.com/repos/${repo}/releases?per_page=15`;
+  const htmlUrl = `https://github.com/${repo}/releases`;
+
+  const res = await ctx.fetchFn(apiUrl, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "delphi-evidence-miner/0.1.0",
+    },
+    signal: AbortSignal.timeout(ctx.timeoutMs),
+  });
+  if (!res.ok) return null;
+  const rows = (await res.json()) as GitHubReleaseRow[];
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+
+  const stable = rows
+    .filter((r) => !r.draft && !r.prerelease)
+    .map((r) => ({ row: r, semver: parseSemver(r.tag_name) }))
+    .filter((x): x is { row: GitHubReleaseRow; semver: [number, number, number] } => x.semver !== null);
+  if (stable.length === 0) return null;
+
+  const sameMinor = stable.filter((x) => x.semver[0] === targetVer[0] && x.semver[1] === targetVer[1]);
+  const pool = sameMinor.length > 0 ? sameMinor : stable;
+  const matching = pool.find((x) => compareSemver(x.semver, targetVer) >= 0);
+  const latest = pool[0]!;
+
+  const nowIso = new Date(ctx.nowMs).toISOString();
+  const factDate = nowIso.slice(0, 10);
+  const targetLabel = `v${targetVer.join(".")}`;
+  const daysSinceLatest = latest.row.published_at
+    ? Number(Math.max(0, (ctx.nowMs - Date.parse(latest.row.published_at)) / 86_400_000).toFixed(1))
+    : undefined;
+
+  const direction: EvidenceDirection = matching ? "YES" : "NO";
+  const impliedYesProbability = matching ? 0.98 : 0.38;
+  const confidence = matching ? 0.98 : 0.72;
+
+  const summary = matching
+    ? `GitHub ${repo} published ${matching.row.tag_name} on ${matching.row.published_at ?? factDate}, satisfying ${targetLabel}.`
+    : `GitHub ${repo} latest stable release is ${latest.row.tag_name} (${latest.row.published_at ?? "unknown date"}); ${targetLabel} is not yet published.`;
+
+  const note =
+    `As of ${factDate} (${nowIso}): Official GitHub Releases API for ${repo} shows latest stable release ` +
+    `${latest.row.tag_name} published at ${latest.row.published_at ?? "unknown"}` +
+    (daysSinceLatest !== undefined ? ` (${daysSinceLatest} days ago).` : ".") +
+    ` Target ${targetLabel} is ${matching ? `ALREADY PUBLISHED (${matching.row.tag_name})` : "not yet present in releases"}.`;
+
+  const links = [matching?.row.html_url ?? latest.row.html_url ?? htmlUrl, htmlUrl].filter(
+    (v, idx, arr) => arr.indexOf(v) === idx,
+  );
+
+  return {
+    marketAddress: market.address,
+    marketQuestion: market.question,
+    adapter: "software-releases",
+    direction,
+    observedAt: nowIso,
+    factDate,
+    summary,
+    note,
+    links,
+    dataPoints: [
+      {
+        label: `Latest GitHub release for ${repo}`,
+        value: latest.row.tag_name,
+        threshold: targetLabel,
+        observedAt: latest.row.published_at ?? nowIso,
+        sourceUrl: htmlUrl,
+      },
+    ],
+    sourceAuthority: "primary_official",
+    confidence,
+    impliedYesProbability,
+    factFingerprint: computeFactFingerprint({
+      marketAddress: market.address,
+      direction,
+      factDate,
+      summary,
+      links,
+    }),
+  };
+}
+
+export async function mineSoftwareReleaseEvidence(
+  market: CompetitionMarket,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const combined = `${market.question} ${market.dataSources.join(" ")}`.toLowerCase();
+  if (combined.includes("nodejs.org/dist/index.json")) {
+    return mineNodeRelease(market, ctx);
+  }
+  if (combined.includes("go.dev/doc/devel/release") || /\bgo\s+\d+\.\d+\.\d+/i.test(market.question)) {
+    return mineGoRelease(market, ctx);
+  }
+  if (combined.includes("github.com/")) {
+    return mineGitHubRelease(market, ctx);
+  }
+  return null;
+}

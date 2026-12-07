@@ -1,0 +1,50 @@
+{
+  "name": "delphi-evidence-miner",
+  "version": "0.1.0",
+  "description": "Autonomous verifiable evidence-mining agent for Gensyn Delphi prediction markets using @gensyn-ai/gensyn-delphi-sdk.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "delphi-evidence-miner": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "mine:dry": "tsx src/cli.ts --dry-run",
+    "mine:live": "tsx src/cli.ts --live",
+    "markets": "tsx src/cli.ts --markets",
+    "status": "tsx src/cli.ts --status"
+  },
+  "keywords": [
+    "gensyn",
+    "delphi",
+    "prediction-markets",
+    "evidence-mining",
+    "ai-agents",
+    "forecasting",
+    "usdc"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.3.0"
+  },
+  "dependencies": {
+    "@gensyn-ai/gensyn-delphi-sdk": "^2.6.2",
+    "dotenv": "^16.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

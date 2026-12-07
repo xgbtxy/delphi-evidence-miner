@@ -1,0 +1,94 @@
+# Delphi Evidence Miner
+
+Production-ready, zero-private-key autonomous evidence-mining agent for **Gensyn × Delphi — Agent Arena: Evidence Mining**, built on the official [`@gensyn-ai/gensyn-delphi-sdk`](https://www.npmjs.com/package/@gensyn-ai/gensyn-delphi-sdk) (`v2.6.2`).
+
+## Why This Architecture
+
+- **Zero Private Keys / Zero Gas Required**: Uses only `DELPHI_API_ACCESS_KEY` (or `DELPHI_API_KEY`) over `Authorization: Bearer` with `EvidenceClient`. Never requests, reads, or stores wallet private keys or seed phrases.
+- **Competition-Rule Compliant by Construction**:
+  - **Hard Opposing-Direction Lock**: Persists an atomic local state ledger (`.state/miner-state.json`) that permanently locks the directional polarity (`YES` or `NO`) of each submitted market and **hard-blocks** conflicting submissions (preventing opposing-side cancellation under Delphi's anti-collusion rules).
+  - **Multi-Market Diversity Planner**: Scores eligible markets by remaining USDC.e judgement/settlement pot, uncertainty leverage (`4p(1-p)`), time-to-cutoff horizon, and specialized adapter coverage — automatically prioritizing uncovered markets to satisfy the **≥ 3 distinct markets** and **≥ 10 judged submissions** qualification rules.
+  - **Standing & Rate-Limit Circuit Breakers**: Reads live `GET /v1/limits`, `GET /v1/markets/{market}/entry-state`, and `GET /v1/submissions?market=...` (including OpenAPI `standing.tier` & `standing.strikes` telemetry) to avoid duplicates, empty pots, or account restriction.
+- **Verifiable First-Party Evidence Pipeline**:
+  - **NOAA NWPS River Hydrology (`api.water.noaa.gov`)**: Live observed stage/flow + 24h delta + official RFC forecast hydrograph matched to the market's exact resolution timestamp.
+  - **WSV PEGELONLINE (`pegelonline.wsv.de`)**: Real-time Rhine/German waterways gauge level (`W`) + 48h trend & damped trajectory.
+  - **NOAA AviationWeather.gov + Open-Meteo NWP**: Live station METAR telemetry + coordinate-matched hourly NWP temperature forecasts.
+  - **NOAA SWPC Space Weather (`services.swpc.noaa.gov`)**: Live 3-hour Planetary K-index JSON + 3-Day Geomagnetic Forecast table parser.
+  - **Software Releases & Standards**: Official `nodejs.org/dist/index.json`, `go.dev/dl/?mode=json`, and GitHub Releases API (`api.github.com/repos/.../releases`) with semver comparison and release-cadence stats.
+  - **NWS Climate & USGS HVO Volcano Hazards**: Official `api.weather.gov` gridpoint forecasts and `volcanoes.usgs.gov` HANS API telemetry.
+  - **Crypto Spot & Macro + Internal Cross-Market Calibration**: Live Binance/CoinGecko public tickers and FRED CSV series. Optional Polymarket Gamma implied-odds checks are strictly restricted to internal calibration metadata and **never** submitted as standalone evidence (per Delphi's Sell Information guidelines).
+  - **Authoritative `dataSources` Fallback**: MediaWiki Siteinfo JSON API and strict dated-record extraction directly from each market's official `dataSources` URLs. Never fabricates URLs or quotes.
+- **Strict Payload & URL Verification**:
+  - Enforces Delphi's hard limits: `marketAddress` (`0x` 40-hex), max **3 items total** (`note` + `links[]`), `note <= 8,000` chars, explicit ISO date (`YYYY-MM-DD`), anti-speculation filter, HTTPS-only public FQDNs (blocks private/local IPs & placeholder domains), and live HTTP reachability checks.
+  - Deterministic UUIDv4 `Idempotency-Key` derived from `(marketAddress, factFingerprint)`.
+
+## Quick Start
+
+```bash
+npm install
+cp .env.example .env
+```
+
+### 1. Inspect Live Eligible Competition Markets (No API Key Needed)
+
+```bash
+npm run markets
+```
+
+### 2. Full End-to-End Dry Run (Live Markets + Live Primary APIs + Live URL Verification, No API Key Needed)
+
+```bash
+npm run mine:dry -- --max-submits 5
+```
+
+### 3. Live Evidence Submission
+
+1. Sign in once at [https://delphi.fyi/](https://delphi.fyi/) to initialize your Delphi profile wallet.
+2. Register on DoraHacks with your **Delphi profile wallet** (shown on your profile at `delphi.fyi`, not your MetaMask address).
+3. Create a Mainnet API key at [https://api-access.delphi.fyi/](https://api-access.delphi.fyi/) and place it in `.env` as `DELPHI_API_ACCESS_KEY=...`.
+4. Run once to inspect current Evidence Terms version:
+   ```bash
+   npm run mine:live -- --max-submits 3
+   ```
+5. Read the Terms URL printed in the output (`https://delphi.fyi/tos`), set `ACCEPT_TERMS=<version>` in `.env`, and run:
+   ```bash
+   npm run mine:live -- --max-submits 5
+   ```
+6. Check local qualification progress (`>= 3` markets, `>= 10` judged):
+   ```bash
+   npm run status
+   ```
+
+## CLI Flags
+
+| Flag | Description |
+| --- | --- |
+| `--dry-run` | Default mode. Mines, verifies, and scores live evidence without calling `/v1/submissions`. |
+| `--live` | Submits passing evidence via `@gensyn-ai/gensyn-delphi-sdk` `EvidenceClient`. |
+| `--markets` | Lists ranked eligible open competition markets with EV score and matched adapters. |
+| `--status` | Shows local state locks, submission audit count, and competition qualification progress. |
+| `--max-submits <n>` | Maximum submissions to evaluate/send per run (default `5`). |
+| `--min-score <0..1>` | Minimum quality & information-gain threshold (default `0.62`). |
+| `--market <0x...>` | Target a single market contract address. |
+| `--category <name>` | Filter markets by category (e.g. `weather_energy_crops`, `releases_standards`). |
+| `--wait` | Poll `EvidenceClient.waitForSubmission()` until terminal verdict in `--live` mode. |
+| `--no-url-verify` | Skip live HTTP HEAD/GET reachability checks (still runs strict syntax/SSRF checks). |
+| `--fixture <path>` | Load `/markets.json` from a local JSON file instead of `competition.delphi.fyi`. |
+| `--json` | Emit machine-readable JSON output. |
+
+## Development & Verification
+
+```bash
+npm run typecheck
+npm test
+npm run build
+```
+
+## Documentation
+
+- [`SUBMISSION.md`](./SUBMISSION.md) — 2-minute competition onboarding, DoraHacks form guide, and one-line launch commands.
+- [`FEEDBACK_BOUNTY.md`](./FEEDBACK_BOUNTY.md) — Structured developer feedback draft targeting Gensyn's SDK & Evidence API feedback bounties (`https://feedback.delphi.fyi/`).
+
+## License
+
+MIT
