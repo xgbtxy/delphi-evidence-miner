@@ -91,7 +91,7 @@ export function createDelphiEvidenceClient(
   const effectiveFetch =
     fetchFn ??
     createRetryingFetch(fetch, {
-      timeoutMs: Math.max(config.httpTimeoutMs, 15_000),
+      timeoutMs: Math.max(config.httpTimeoutMs, 45_000),
       retries: 2,
       retryDelayMs: 400,
       retryIdempotentPost: true,
