@@ -1,5 +1,5 @@
 import { config as loadDotenv } from "dotenv";
-import type { MinerConfig } from "./types.js";
+import type { EvidenceDirection, MinerConfig } from "./types.js";
 
 const ASCII_HEADER_RE = /^[\x20-\x7E]{1,64}$/;
 const PLACEHOLDER_KEY_PATTERNS = [
@@ -59,6 +59,13 @@ export function loadConfig(
   let filterMarketAddress: string | undefined;
   let filterCategory: string | undefined;
   let fixturePath: string | undefined;
+  const attachmentFilePaths: string[] = [];
+  let manualNote: string | undefined;
+  let manualNoteFile: string | undefined;
+  const manualLinks: string[] = [];
+  let manualDirection: EvidenceDirection | undefined;
+  let radarUnsubmittedOnly = false;
+  let radarHorizonHours = parseNumber(env.RADAR_HORIZON_HOURS, 48, "RADAR_HORIZON_HOURS");
   let waitForJudgement = parseBool(env.WAIT_FOR_JUDGEMENT, false);
   let verifyUrlsLive = parseBool(env.VERIFY_URLS_LIVE, true);
   let submitDelayMs = parseNumber(env.SUBMIT_DELAY_MS, 0, "SUBMIT_DELAY_MS");
@@ -72,6 +79,12 @@ export function loadConfig(
       mode = "live";
     } else if (arg === "--markets") {
       mode = "markets";
+    } else if (arg === "--radar" || arg === "--new-markets") {
+      mode = "radar";
+    } else if (arg === "--unsubmitted") {
+      radarUnsubmittedOnly = true;
+    } else if (arg === "--horizon-hours" && argv[i + 1]) {
+      radarHorizonHours = parseNumber(argv[++i], radarHorizonHours, "--horizon-hours");
     } else if (arg === "--status") {
       mode = "status";
     } else if (arg === "--sync") {
@@ -96,6 +109,34 @@ export function loadConfig(
       filterCategory = argv[++i]!.trim();
     } else if (arg === "--fixture" && argv[i + 1]) {
       fixturePath = argv[++i]!.trim();
+    } else if ((arg === "--files" || arg === "--file") && argv[i + 1]) {
+      const rawPaths = argv[++i]!.trim();
+      const parts = rawPaths.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 1 && parts.every((p) => /\.[a-z0-9]{2,5}$/i.test(p))) {
+        attachmentFilePaths.push(...parts);
+      } else if (rawPaths) {
+        attachmentFilePaths.push(rawPaths);
+      }
+    } else if (arg === "--note" && argv[i + 1]) {
+      manualNote = argv[++i]!;
+    } else if (arg === "--note-file" && argv[i + 1]) {
+      manualNoteFile = argv[++i]!.trim();
+    } else if ((arg === "--link" || arg === "--links") && argv[i + 1]) {
+      const rawLinks = argv[++i]!.trim();
+      for (const l of rawLinks.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (l.startsWith("http://") || l.startsWith("https://")) {
+          manualLinks.push(l);
+        }
+      }
+      if (manualLinks.length === 0 && rawLinks) {
+        manualLinks.push(rawLinks);
+      }
+    } else if (arg === "--direction" && argv[i + 1]) {
+      const dir = argv[++i]!.trim().toUpperCase();
+      if (dir !== "YES" && dir !== "NO" && dir !== "NEUTRAL") {
+        throw new Error(`Invalid --direction "${dir}": expected YES, NO, or NEUTRAL.`);
+      }
+      manualDirection = dir;
     }
   }
 
@@ -161,6 +202,13 @@ export function loadConfig(
     filterMarketAddress,
     filterCategory,
     fixturePath,
+    attachmentFilePaths: attachmentFilePaths.length > 0 ? attachmentFilePaths : undefined,
+    manualNote,
+    manualNoteFile,
+    manualLinks: manualLinks.length > 0 ? manualLinks : undefined,
+    manualDirection,
+    radarUnsubmittedOnly,
+    radarHorizonHours,
     jsonOutput,
   };
 }

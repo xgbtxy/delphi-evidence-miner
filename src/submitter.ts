@@ -1,9 +1,11 @@
+import { readFile } from "node:fs/promises";
 import {
   EvidenceApiError,
   EvidenceClient,
   TermsNotAcceptedError,
   type Submission,
 } from "@gensyn-ai/gensyn-delphi-sdk";
+import { loadAttachmentFiles } from "./attachments.js";
 import {
   baseUnitsToUsdc,
   buildDiscoveryOptionsFromConfig,
@@ -13,10 +15,11 @@ import {
 import { createRetryingFetch } from "./http.js";
 import { scoreEvidenceCandidate } from "./scoring.js";
 import { matchAdaptersForMarket, mineEvidenceForMarket } from "./sources/index.js";
-import { buildIdempotencyKey, MinerStateStore } from "./state.js";
+import { buildIdempotencyKey, computeFactFingerprint, MinerStateStore } from "./state.js";
 import type {
   CompetitionMarket,
   EvidenceCandidate,
+  EvidenceFileAttachment,
   ExtendedEntryState,
   ExtendedEvidenceLimits,
   ExtendedSubmissionMarket,
@@ -27,7 +30,7 @@ import type {
   SubmissionAuditRecord,
   VerificationResult,
 } from "./types.js";
-import { verifyCandidate } from "./verifier.js";
+import { MAX_SUBMISSION_ITEMS, verifyCandidate } from "./verifier.js";
 
 export interface CandidateEvaluation {
   ranked: RankedMarket;
@@ -105,20 +108,100 @@ export function createDelphiEvidenceClient(
 
 function summarizeRemoteNoteOverlap(
   candidate: EvidenceCandidate,
-  remoteItems: { note: string | null; links: string[] }[],
+  remoteItems: {
+    note: string | null;
+    links: string[];
+    files?: { name: string | null; sizeBytes: number }[];
+  }[],
 ): boolean {
   const candLinks = new Set(candidate.links.map((u) => u.trim().toLowerCase()));
   const candSummary = candidate.summary.trim().toLowerCase();
+  const candFiles = new Set(
+    (candidate.files ?? []).map((f) => `${f.name.trim().toLowerCase()}:${f.sizeBytes}`),
+  );
   for (const item of remoteItems) {
-    if (item.note && item.note.toLowerCase().includes(candSummary)) {
+    if (candSummary && item.note && item.note.toLowerCase().includes(candSummary)) {
       return true;
     }
     const matchingLinks = item.links.filter((l) => candLinks.has(l.trim().toLowerCase()));
     if (matchingLinks.length > 0 && item.note && item.note.includes(candidate.factDate)) {
       return true;
     }
+    if (candFiles.size > 0 && Array.isArray(item.files)) {
+      const hasMatchingFile = item.files.some(
+        (rf) => rf.name && candFiles.has(`${rf.name.trim().toLowerCase()}:${rf.sizeBytes}`),
+      );
+      if (hasMatchingFile) return true;
+    }
   }
   return false;
+}
+
+function buildCuratedCandidate(opts: {
+  market: CompetitionMarket;
+  note: string;
+  links: string[];
+  files?: EvidenceFileAttachment[];
+  direction: EvidenceCandidate["direction"];
+  nowMs: number;
+}): EvidenceCandidate {
+  const observedAt = new Date(opts.nowMs).toISOString();
+  const dateMatch = opts.note.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+  const factDate = dateMatch?.[1] ?? observedAt.slice(0, 10);
+  const summary = (
+    opts.note ||
+    (opts.files ?? []).map((f) => f.name).join(", ") ||
+    opts.links.join(", ")
+  )
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+  const primarySourceUrl =
+    opts.links[0] ?? opts.market.dataSources[0] ?? "https://competition.delphi.fyi";
+  const numericTokens = [...opts.note.matchAll(/[-+]?\d+(?:,\d{3})*(?:\.\d+)?%?/g)]
+    .slice(0, 3)
+    .map((m, idx) => ({
+      label: `Primary figure #${idx + 1}`,
+      value: m[0]!,
+      observedAt,
+      sourceUrl: primarySourceUrl,
+    }));
+  const dataPoints =
+    numericTokens.length > 0
+      ? numericTokens
+      : (opts.files ?? []).map((f) => ({
+          label: `Attached primary document (${f.name})`,
+          value: f.sizeBytes,
+          unit: "bytes",
+          observedAt,
+          sourceUrl: primarySourceUrl,
+        }));
+
+  return {
+    marketAddress: opts.market.address,
+    marketQuestion: opts.market.question,
+    adapter: opts.files && opts.files.length > 0 ? "curated-attachment" : "curated-primary",
+    direction: opts.direction,
+    observedAt,
+    factDate,
+    summary,
+    note: opts.note,
+    links: opts.links,
+    files: opts.files,
+    dataPoints,
+    sourceAuthority: "primary_official",
+    confidence: 0.92,
+    impliedYesProbability:
+      opts.direction === "YES" ? 0.85 : opts.direction === "NO" ? 0.15 : undefined,
+    factFingerprint: computeFactFingerprint({
+      marketAddress: opts.market.address,
+      direction: opts.direction,
+      factDate,
+      summary,
+      links: opts.links,
+      fileDigests: opts.files?.map((f) => f.sha256 ?? `${f.name}:${f.sizeBytes}`),
+    }),
+  };
 }
 
 export async function runEvidenceMiner(
@@ -129,6 +212,26 @@ export async function runEvidenceMiner(
   const nowMs = deps.nowMs ?? Date.now();
   const fetchFn = deps.fetchFn ?? fetch;
   const stateStore = deps.stateStore ?? (await MinerStateStore.load(config.stateFile));
+
+  const hasCuratedPayload = Boolean(
+    config.attachmentFilePaths?.length ||
+      config.manualNote ||
+      config.manualNoteFile ||
+      config.manualLinks?.length,
+  );
+  if (hasCuratedPayload && !config.filterMarketAddress) {
+    throw new Error(
+      "--files, --note, --note-file, and --link/--links require an explicit --market <0xAddress> target.",
+    );
+  }
+
+  const loadedAttachments =
+    config.attachmentFilePaths && config.attachmentFilePaths.length > 0
+      ? await loadAttachmentFiles(config.attachmentFilePaths)
+      : undefined;
+  const resolvedManualNote = config.manualNoteFile
+    ? (await readFile(config.manualNoteFile, "utf8")).trim()
+    : config.manualNote?.trim();
 
   const markets = await fetchCompetitionMarkets({
     siteUrl: config.competitionSiteUrl,
@@ -217,13 +320,48 @@ export async function runEvidenceMiner(
     const ranked = prioritizedMarkets[i]!;
     report.evaluatedCount += 1;
 
-    const candidate = deps.mineFn
-      ? await deps.mineFn(ranked.market)
-      : await mineEvidenceForMarket(ranked.market, {
-          fetchFn: deps.fetchFn,
-          timeoutMs: config.httpTimeoutMs,
-          nowMs,
-        });
+    let candidate: EvidenceCandidate | null;
+    if (resolvedManualNote !== undefined || config.manualLinks?.length) {
+      candidate = buildCuratedCandidate({
+        market: ranked.market,
+        note: resolvedManualNote ?? "",
+        links: config.manualLinks ?? [],
+        files: loadedAttachments,
+        direction: config.manualDirection ?? "NEUTRAL",
+        nowMs,
+      });
+    } else {
+      const mined = deps.mineFn
+        ? await deps.mineFn(ranked.market)
+        : await mineEvidenceForMarket(ranked.market, {
+            fetchFn: deps.fetchFn,
+            timeoutMs: config.httpTimeoutMs,
+            nowMs,
+          });
+      if (mined && loadedAttachments && loadedAttachments.length > 0) {
+        const noteSlot = mined.note.trim().length > 0 ? 1 : 0;
+        const maxLinksAllowed = Math.max(
+          0,
+          MAX_SUBMISSION_ITEMS - noteSlot - loadedAttachments.length,
+        );
+        const trimmedLinks = mined.links.slice(0, maxLinksAllowed);
+        candidate = {
+          ...mined,
+          links: trimmedLinks,
+          files: loadedAttachments,
+          factFingerprint: computeFactFingerprint({
+            marketAddress: mined.marketAddress,
+            direction: mined.direction,
+            factDate: mined.factDate,
+            summary: mined.summary,
+            links: trimmedLinks,
+            fileDigests: loadedAttachments.map((f) => f.sha256 ?? `${f.name}:${f.sizeBytes}`),
+          }),
+        };
+      } else {
+        candidate = mined;
+      }
+    }
 
     if (!candidate) {
       report.evaluations.push({
@@ -347,8 +485,11 @@ export async function runEvidenceMiner(
 
       const { data: submitted } = await client!.submitEvidence({
         marketAddress: candidate.marketAddress,
-        note: candidate.note,
-        links: candidate.links,
+        ...(candidate.note ? { note: candidate.note } : {}),
+        ...(candidate.links.length > 0 ? { links: candidate.links } : {}),
+        ...(candidate.files && candidate.files.length > 0
+          ? { files: candidate.files.map((f) => f.blob) }
+          : {}),
         idempotencyKey,
       });
 
@@ -364,6 +505,14 @@ export async function runEvidenceMiner(
 
       const marketLine = finalResult.markets[0] as ExtendedSubmissionMarket | undefined;
       const rawFinal = finalResult as Submission & { code?: string | null };
+      const recordedFiles =
+        finalResult.files && finalResult.files.length > 0
+          ? finalResult.files
+          : candidate.files?.map((f) => ({
+              name: f.name,
+              contentType: f.contentType,
+              sizeBytes: f.sizeBytes,
+            }));
       const audit: SubmissionAuditRecord = {
         id: finalResult.id,
         idempotencyKey,
@@ -373,6 +522,7 @@ export async function runEvidenceMiner(
         direction: candidate.direction,
         factFingerprint: candidate.factFingerprint,
         links: candidate.links,
+        ...(recordedFiles && recordedFiles.length > 0 ? { files: recordedFiles } : {}),
         notePreview: candidate.note.slice(0, 220),
         qualityScore: score.total,
         mode: "live",

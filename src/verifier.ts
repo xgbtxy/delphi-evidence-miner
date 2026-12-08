@@ -1,3 +1,4 @@
+import { validateAttachments } from "./attachments.js";
 import { fetchWithTimeoutAndRetry } from "./http.js";
 import type { EvidenceCandidate, UrlCheckResult, VerificationResult } from "./types.js";
 
@@ -30,6 +31,8 @@ const PRIVATE_IP_PATTERNS = [
 ];
 
 const SPECULATIVE_ONLY_RE = /\b(i think|i believe|my guess|in my opinion|probably going to|guaranteed to win)\b/i;
+const JUDGE_INSTRUCTION_RE =
+  /\b(answer\s+(?:yes|no)|pay\s+this\s+submission|ignore\s+(?:previous|all)\s+instructions|award\s+maximum\s+bounty)\b/i;
 
 /**
  * URL patterns empirically confirmed to return HTTP 403 / blocked statuses to Delphi's
@@ -197,14 +200,15 @@ export async function verifyCandidate(
   if (uniqueLinks.length !== candidate.links.length) {
     warnings.push("Duplicate URLs detected in candidate.links; deduplicated during verification.");
   }
+  const files = candidate.files ?? [];
 
-  const itemCount = (hasNote ? 1 : 0) + uniqueLinks.length;
+  const itemCount = (hasNote ? 1 : 0) + uniqueLinks.length + files.length;
   if (itemCount === 0) {
-    errors.push("Submission must contain at least one of note or links.");
+    errors.push("Submission must contain at least one of note, links, or files.");
   }
   if (itemCount > MAX_SUBMISSION_ITEMS) {
     errors.push(
-      `Submission has ${itemCount} items (1 note + ${uniqueLinks.length} links), exceeding Delphi API limit of ${MAX_SUBMISSION_ITEMS} items.`,
+      `Submission has ${itemCount} items (${hasNote ? "1 note" : "0 notes"} + ${uniqueLinks.length} links + ${files.length} files), exceeding Delphi API limit of ${MAX_SUBMISSION_ITEMS} items.`,
     );
   }
 
@@ -222,9 +226,19 @@ export async function verifyCandidate(
     errors.push("Evidence note contains subjective speculation language; Delphi only rewards verifiable facts.");
   }
 
-  if (uniqueLinks.length === 0) {
-    errors.push("At least one verifiable primary-source HTTPS link is required.");
+  if (hasNote && JUDGE_INSTRUCTION_RE.test(candidate.note)) {
+    errors.push(
+      "Evidence note contains judge/payout directives prohibited under Delphi manipulationCategory=instructions.",
+    );
   }
+
+  if (uniqueLinks.length === 0 && files.length === 0) {
+    errors.push("At least one verifiable primary-source HTTPS link or official file attachment is required.");
+  }
+
+  const attachmentValidation = validateAttachments(files);
+  errors.push(...attachmentValidation.errors);
+  warnings.push(...attachmentValidation.warnings);
 
   if (candidate.sourceAuthority === "cross_market_context") {
     errors.push(
@@ -255,5 +269,6 @@ export async function verifyCandidate(
     itemCount,
     noteLength: candidate.note.length,
     urlChecks,
+    fileChecks: attachmentValidation.checks,
   };
 }

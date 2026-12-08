@@ -6,6 +6,7 @@ import {
   fetchCompetitionMarkets,
   rankMarkets,
 } from "./discovery.js";
+import { buildMarketRadar, formatRadarText } from "./radar.js";
 import { matchAdaptersForMarket } from "./sources/index.js";
 import { MinerStateStore } from "./state.js";
 import { createDelphiEvidenceClient, runEvidenceMiner, type MinerRunReport } from "./submitter.js";
@@ -47,6 +48,11 @@ function formatReportText(report: MinerRunReport): string {
     if (ev.candidate && (ev.action === "would_submit_dry_run" || ev.action === "submitted_live")) {
       lines.push(`  Adapter: ${ev.candidate.adapter} | Direction: ${ev.candidate.direction} | Score: ${ev.score?.total.toFixed(3)}`);
       lines.push(`  Links (${ev.candidate.links.length}): ${ev.candidate.links.join(" , ")}`);
+      if (ev.candidate.files && ev.candidate.files.length > 0) {
+        lines.push(
+          `  Files (${ev.candidate.files.length}): ${ev.candidate.files.map((f) => `${f.name} (${f.contentType}, ${f.sizeBytes}B)`).join(" , ")}`,
+        );
+      }
       lines.push(`  Note: ${ev.candidate.note}`);
       if (ev.idempotencyKey) {
         lines.push(`  Idempotency-Key: ${ev.idempotencyKey}`);
@@ -128,6 +134,30 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     for (const m of Object.values(snapshot.markets)) {
       console.log(`  - ${m.marketAddress} | locked=${m.lockedDirection ?? "NONE"} | submits=${m.submissionCount} | ${m.marketQuestion}`);
     }
+    return;
+  }
+
+  if (config.mode === "radar") {
+    const markets = await fetchCompetitionMarkets({
+      siteUrl: config.competitionSiteUrl,
+      fixturePath: config.fixturePath,
+      timeoutMs: config.httpTimeoutMs,
+    });
+    const radar = buildMarketRadar(markets, {
+      minJudgementPotUsdc: config.minJudgementPotUsdc,
+      maxSubmissionsPerMarket: config.maxSubmissionsPerMarket,
+      unsubmittedOnly: config.radarUnsubmittedOnly,
+      horizonHours: config.radarHorizonHours,
+      filterCategory: config.filterCategory,
+      filterMarketAddress: config.filterMarketAddress,
+      stateStore,
+      matchAdapters: matchAdaptersForMarket,
+    });
+    if (config.jsonOutput) {
+      console.log(JSON.stringify(radar, null, 2));
+      return;
+    }
+    console.log(formatRadarText(radar));
     return;
   }
 

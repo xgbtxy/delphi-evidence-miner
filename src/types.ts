@@ -66,6 +66,26 @@ export interface QuantDataPoint {
   sourceUrl: string;
 }
 
+export interface EvidenceFileAttachment {
+  name: string;
+  contentType: string;
+  sizeBytes: number;
+  sourcePath?: string;
+  blob: Blob;
+  pdfPageCount?: number;
+  sha256?: string;
+  textPreview?: string;
+}
+
+export interface FileCheckResult {
+  name: string;
+  contentType: string;
+  sizeBytes: number;
+  valid: boolean;
+  pdfPageCount?: number;
+  reason?: string;
+}
+
 export interface EvidenceCandidate {
   marketAddress: string;
   marketQuestion: string;
@@ -76,6 +96,7 @@ export interface EvidenceCandidate {
   summary: string;
   note: string;
   links: string[];
+  files?: EvidenceFileAttachment[];
   dataPoints: QuantDataPoint[];
   sourceAuthority: SourceAuthorityTier;
   /** Internal confidence in the directional / factual signal (0..1). */
@@ -104,6 +125,7 @@ export interface VerificationResult {
   itemCount: number;
   noteLength: number;
   urlChecks: UrlCheckResult[];
+  fileChecks?: FileCheckResult[];
 }
 
 export interface QualityScoreBreakdown {
@@ -190,6 +212,7 @@ export interface SubmissionAuditRecord {
   direction: EvidenceDirection;
   factFingerprint: string;
   links: string[];
+  files?: { name: string | null; contentType: string; sizeBytes: number }[];
   notePreview: string;
   qualityScore: number;
   mode: "dry-run" | "live";
@@ -243,8 +266,62 @@ export interface QualificationProgress {
   totalBountyUsdc: number;
 }
 
+export interface RadarOptions {
+  nowMs?: number;
+  minJudgementPotUsdc?: number;
+  maxSubmissionsPerMarket?: number;
+  unsubmittedOnly?: boolean;
+  horizonHours?: number;
+  filterCategory?: string;
+  filterMarketAddress?: string;
+}
+
+export interface RadarMarketEntry {
+  market: CompetitionMarket;
+  listedAt: string | null;
+  listedAgeHours: number | null;
+  isFreshUnder1h: boolean;
+  isFreshUnder6h: boolean;
+  judgementPotInitialUsdc: number;
+  judgementPotRemainingUsdc: number;
+  settlementPotRemainingUsdc: number;
+  potRetentionRatio: number;
+  hoursToCutoff: number;
+  cutoffUtc: string;
+  cutoffCst: string;
+  uncertaintyLeverage: number;
+  alreadySubmittedCount: number;
+  remainingSlots: number;
+  lockedDirection: "YES" | "NO" | null;
+  matchedAdapters: string[];
+}
+
+export interface RadarCatalystEntry {
+  triggerKind: "scheduled_catalyst" | "evidence_cutoff";
+  triggerAtIso: string;
+  triggerUtc: string;
+  triggerCst: string;
+  hoursUntilTrigger: number;
+  entry: RadarMarketEntry;
+}
+
+export interface RadarReport {
+  generatedAt: string;
+  generatedUtc: string;
+  generatedCst: string;
+  totalMarketsFetched: number;
+  openActionableCount: number;
+  freshUnder1hCount: number;
+  freshUnder6hCount: number;
+  highPot15PlusUnsubmittedCount: number;
+  horizonHours: number;
+  freshListings: RadarMarketEntry[];
+  highPotUnsubmitted: RadarMarketEntry[];
+  upcomingCatalysts: RadarCatalystEntry[];
+}
+
 export interface MinerConfig {
-  mode: "dry-run" | "live" | "markets" | "status" | "sync";
+  mode: "dry-run" | "live" | "markets" | "radar" | "status" | "sync";
   apiUrl: string;
   competitionSiteUrl: string;
   apiKey?: string;
@@ -268,5 +345,12 @@ export interface MinerConfig {
   filterMarketAddress?: string;
   filterCategory?: string;
   fixturePath?: string;
+  attachmentFilePaths?: string[];
+  manualNote?: string;
+  manualNoteFile?: string;
+  manualLinks?: string[];
+  manualDirection?: EvidenceDirection;
+  radarUnsubmittedOnly?: boolean;
+  radarHorizonHours?: number;
   jsonOutput: boolean;
 }

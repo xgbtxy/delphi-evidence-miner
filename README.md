@@ -18,8 +18,9 @@ Production-ready, zero-private-key autonomous evidence-mining agent for **Gensyn
   - **NWS Climate & USGS HVO Volcano Hazards**: Official `api.weather.gov` gridpoint forecasts and `volcanoes.usgs.gov` HANS API telemetry.
   - **Crypto Spot & Macro + Internal Cross-Market Calibration**: Live Binance/CoinGecko public tickers and FRED CSV series. Optional Polymarket Gamma implied-odds checks are strictly restricted to internal calibration metadata and **never** submitted as standalone evidence (per Delphi's Sell Information guidelines).
   - **Authoritative `dataSources` Fallback**: MediaWiki Siteinfo JSON API and strict dated-record extraction directly from each market's official `dataSources` URLs. Never fabricates URLs or quotes.
-- **Strict Payload & URL Verification**:
-  - Enforces Delphi's hard limits: `marketAddress` (`0x` 40-hex), max **3 items total** (`note` + `links[]`), `note <= 8,000` chars, explicit ISO date (`YYYY-MM-DD`), anti-speculation filter, HTTPS-only public FQDNs (blocks private/local IPs & placeholder domains), and live HTTP reachability checks.
+- **Strict Payload, File Attachment & URL Verification**:
+  - Enforces Delphi's hard limits: `marketAddress` (`0x` 40-hex), max **3 items total** (`note` + `links[]` + `files`), `note <= 8,000` chars, explicit ISO date (`YYYY-MM-DD`), anti-speculation & anti-manipulation directive filters, HTTPS-only public FQDNs, and live HTTP reachability checks.
+  - Native `multipart/form-data` `--files <path>` attachment pipeline supporting all 8 Delphi formats (`PNG`, `JPEG`, `WebP`, `PDF` ≤20 pages, `TXT`, `DOC`, `DOCX`, `CSV`, ≤10 MB total) with Cloudflare WAF SQL-text preflight screening.
   - Deterministic UUIDv4 `Idempotency-Key` derived from `(marketAddress, factFingerprint)`.
 
 ## Quick Start
@@ -29,10 +30,11 @@ npm install
 cp .env.example .env
 ```
 
-### 1. Inspect Live Eligible Competition Markets (No API Key Needed)
+### 1. Inspect Live Eligible Competition Markets & Alpha Radar (No API Key Needed)
 
 ```bash
 npm run markets
+npm run radar
 ```
 
 ### 2. Full End-to-End Dry Run (Live Markets + Live Primary APIs + Live URL Verification, No API Key Needed)
@@ -66,6 +68,13 @@ npm run mine:dry -- --max-submits 5
 | `--dry-run` | Default mode. Mines, verifies, and scores live evidence without calling `/v1/submissions`. |
 | `--live` | Submits passing evidence via `@gensyn-ai/gensyn-delphi-sdk` `EvidenceClient`. |
 | `--markets` | Lists ranked eligible open competition markets with EV score and matched adapters. |
+| `--radar` / `--new-markets` | Alpha radar: newly listed markets (`listedAt` DESC), `$15+` unsubmitted pots, and 0-minute UTC/CST catalyst schedule. |
+| `--unsubmitted` | In `--radar` mode, show only markets with `0` local submissions. |
+| `--files <path>` | Attach official primary documents (`PDF`, `CSV`, `TXT`, `PNG`, `JPEG`, `WebP`, `DOC`, `DOCX`) via `multipart/form-data` (requires `--market`). |
+| `--note` / `--note-file` | Provide curated dated factual note text or file for a targeted `--market` submission. |
+| `--link <url>` | Attach explicit primary-source HTTPS URL(s) for a targeted `--market` submission. |
+| `--direction <YES\|NO\|NEUTRAL>` | Explicit directional lock tag for curated `--market` submissions. |
+| `--sync` | Reconcile remote account submissions and verdicts from `GET /v1/submissions` into local state. |
 | `--status` | Shows local state locks, submission audit count, and competition qualification progress. |
 | `--max-submits <n>` | Maximum submissions to evaluate/send per run (default `5`). |
 | `--min-score <0..1>` | Minimum quality & information-gain threshold (default `0.62`). |

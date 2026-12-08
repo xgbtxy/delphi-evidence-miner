@@ -31,14 +31,19 @@ export function computeFactFingerprint(parts: {
   factDate: string;
   summary: string;
   links: string[];
+  fileDigests?: string[];
 }): string {
-  const normalized = JSON.stringify({
+  const payload: Record<string, unknown> = {
     m: parts.marketAddress.toLowerCase(),
     d: parts.direction,
     dt: parts.factDate,
     s: parts.summary.trim().toLowerCase().replace(/\s+/g, " "),
     l: [...parts.links].map((u) => u.trim().toLowerCase()).sort(),
-  });
+  };
+  if (parts.fileDigests && parts.fileDigests.length > 0) {
+    payload.f = [...parts.fileDigests].map((f) => f.trim().toLowerCase()).sort();
+  }
+  const normalized = JSON.stringify(payload);
   return createHash("sha256").update(normalized).digest("hex");
 }
 
@@ -266,6 +271,7 @@ export class MinerStateStore {
       agentId?: string | null;
       note?: string | null;
       links?: string[];
+      files?: Array<{ name: string | null; contentType: string; sizeBytes: number }>;
       status: string;
       code?: string | null;
       markets?: Array<{
@@ -356,9 +362,12 @@ export class MinerStateStore {
       if (!marketAddress) continue;
       const note = remote.note ?? "";
       const links = Array.isArray(remote.links) ? [...remote.links] : [];
+      const files = Array.isArray(remote.files) ? [...remote.files] : undefined;
       const submittedAt = remote.createdAt ?? new Date().toISOString();
       const fp = createHash("sha256")
-        .update(`${marketAddress}:${note.trim().toLowerCase()}:${links.join(",")}`)
+        .update(
+          `${marketAddress}:${note.trim().toLowerCase()}:${links.join(",")}:${(files ?? []).map((f) => `${f.name ?? ""}:${f.sizeBytes}`).join(",")}`,
+        )
         .digest("hex");
       const marketQuestion = resolveQuestion(marketAddress);
 
@@ -371,6 +380,7 @@ export class MinerStateStore {
         direction: "NEUTRAL",
         factFingerprint: fp,
         links,
+        ...(files && files.length > 0 ? { files } : {}),
         notePreview: note.slice(0, 220),
         qualityScore: 0,
         mode: "live",
