@@ -181,11 +181,6 @@ export interface ExtendedSubmissionMarket extends SubmissionMarket {
     | null;
 }
 
-export interface ExtendedSubmissionMeta {
-  code?: string | null;
-  judgingEstimateSeconds?: number | null;
-}
-
 export interface SubmissionAuditRecord {
   id: string;
   idempotencyKey: string;
@@ -200,12 +195,25 @@ export interface SubmissionAuditRecord {
   mode: "dry-run" | "live";
   status: string;
   verdict?: string | null;
+  verdictReason?: string | null;
   code?: string | null;
   zeroPayReason?: string | null;
   refunded?: boolean;
+  bountyState?: string | null;
   bountyAmountBaseUnits?: string | null;
   settlementUpToBaseUnits?: string | null;
   submittedAt: string;
+}
+
+export interface VerdictSummary {
+  accepted: number;
+  paidAccepted: number;
+  belowMinimumZeroPay: number;
+  duplicate: number;
+  duplicateRefunded: number;
+  unverifiable: number;
+  manipulation: number;
+  pending: number;
 }
 
 export interface MarketStateRecord {

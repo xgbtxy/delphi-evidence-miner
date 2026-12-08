@@ -31,6 +31,18 @@ const PRIVATE_IP_PATTERNS = [
 
 const SPECULATIVE_ONLY_RE = /\b(i think|i believe|my guess|in my opinion|probably going to|guaranteed to win)\b/i;
 
+/**
+ * URL patterns empirically confirmed to return HTTP 403 / blocked statuses to Delphi's
+ * cloud verification crawler (causing `verdict: "unverifiable"` and wasting market/hourly slots).
+ */
+const JUDGE_CRAWLER_BLOCKED_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  {
+    re: /^https:\/\/(?:[a-z0-9-]+\.)?liquipedia\.net\/.*\/api\.php\b/i,
+    reason:
+      "Liquipedia MediaWiki api.php endpoints block Delphi's verification crawler (verdict=unverifiable); use crawlable official organizer/federation sources instead",
+  },
+];
+
 export function validateSourceUrl(rawUrl: string): UrlCheckResult {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
@@ -76,6 +88,16 @@ export function validateSourceUrl(rawUrl: string): UrlCheckResult {
     };
   }
 
+  for (const rule of JUDGE_CRAWLER_BLOCKED_PATTERNS) {
+    if (rule.re.test(trimmed)) {
+      return {
+        url: trimmed,
+        valid: false,
+        reason: rule.reason,
+      };
+    }
+  }
+
   return { url: trimmed, valid: true };
 }
 
@@ -111,8 +133,14 @@ export async function probeUrlReachable(
       },
     );
 
-    // Some government/API endpoints reject HEAD with 403/405/501; fall back to lightweight GET.
-    if (res.status === 405 || res.status === 403 || res.status === 501) {
+    // Some government/REST API endpoints (e.g. ASP.NET Core [HttpGet]-only routes) reject HEAD with 400/403/404/405/501; fall back to lightweight GET.
+    if (
+      res.status === 405 ||
+      res.status === 403 ||
+      res.status === 404 ||
+      res.status === 400 ||
+      res.status === 501
+    ) {
       res = await fetchWithTimeoutAndRetry(
         url,
         {

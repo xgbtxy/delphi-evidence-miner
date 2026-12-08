@@ -8,6 +8,7 @@ import type {
   MinerStateFile,
   QualificationProgress,
   SubmissionAuditRecord,
+  VerdictSummary,
 } from "./types.js";
 import { baseUnitsToUsdc } from "./discovery.js";
 
@@ -271,46 +272,77 @@ export class MinerStateStore {
         marketAddress?: string;
         status?: string;
         verdict?: string | null;
+        reason?: string | null;
         refunded?: boolean;
         zeroPayReason?: string | null;
         bounty?: { amount?: string; state?: string } | null;
         settlementUpTo?: string | null;
       }>;
     }>,
+    marketQuestionsByAddress?: Record<string, string>,
   ): number {
     let updated = 0;
     const byId = new Map(remoteItems.map((item) => [item.id, item]));
     const existingIds = new Set(this.state.history.map((h) => h.id));
+    const resolveQuestion = (addrLower: string, current?: string): string => {
+      const fromCatalog = marketQuestionsByAddress?.[addrLower];
+      if (fromCatalog) return fromCatalog;
+      if (current && !/^0x[0-9a-f]{40}$/i.test(current)) return current;
+      const fromMarket = this.state.markets[addrLower]?.marketQuestion;
+      if (fromMarket && !/^0x[0-9a-f]{40}$/i.test(fromMarket)) return fromMarket;
+      return current ?? addrLower;
+    };
 
     for (const rec of this.state.history) {
+      const addrLower = rec.marketAddress.toLowerCase();
+      const nextQuestion = resolveQuestion(addrLower, rec.marketQuestion);
+      const mState = this.state.markets[addrLower];
+      if (mState && nextQuestion !== mState.marketQuestion && !/^0x[0-9a-f]{40}$/i.test(nextQuestion)) {
+        mState.marketQuestion = nextQuestion;
+      }
+
       const remote = byId.get(rec.id);
-      if (!remote) continue;
+      if (!remote) {
+        if (rec.marketQuestion !== nextQuestion) {
+          rec.marketQuestion = nextQuestion;
+          updated += 1;
+        }
+        continue;
+      }
       const ml =
         remote.markets?.find(
-          (m) => m.marketAddress?.toLowerCase() === rec.marketAddress.toLowerCase(),
+          (m) => m.marketAddress?.toLowerCase() === addrLower,
         ) ?? remote.markets?.[0];
       const nextStatus = remote.status;
       const nextVerdict = ml?.verdict ?? rec.verdict ?? null;
+      const nextReason = ml?.reason ?? rec.verdictReason ?? null;
       const nextCode = remote.code ?? rec.code ?? null;
       const nextZeroPay = ml?.zeroPayReason ?? rec.zeroPayReason ?? null;
       const nextRefunded = ml?.refunded ?? rec.refunded ?? false;
+      const nextBountyState = ml?.bounty?.state ?? rec.bountyState ?? null;
       const nextBounty = ml?.bounty?.amount ?? rec.bountyAmountBaseUnits ?? null;
       const nextSettlement = ml?.settlementUpTo ?? rec.settlementUpToBaseUnits ?? null;
 
       if (
+        rec.marketQuestion !== nextQuestion ||
         rec.status !== nextStatus ||
         rec.verdict !== nextVerdict ||
+        (rec.verdictReason ?? null) !== nextReason ||
         rec.code !== nextCode ||
         rec.zeroPayReason !== nextZeroPay ||
         Boolean(rec.refunded) !== Boolean(nextRefunded) ||
+        (rec.bountyState ?? null) !== nextBountyState ||
         rec.bountyAmountBaseUnits !== nextBounty ||
         rec.settlementUpToBaseUnits !== nextSettlement
       ) {
+        rec.marketQuestion = nextQuestion;
         rec.status = nextStatus;
         rec.verdict = nextVerdict;
+        rec.verdictReason = nextReason;
         rec.code = nextCode;
         rec.zeroPayReason = nextZeroPay;
         rec.refunded = nextRefunded;
+        rec.bountyState = nextBountyState;
         rec.bountyAmountBaseUnits = nextBounty;
         rec.settlementUpToBaseUnits = nextSettlement;
         updated += 1;
@@ -328,12 +360,13 @@ export class MinerStateStore {
       const fp = createHash("sha256")
         .update(`${marketAddress}:${note.trim().toLowerCase()}:${links.join(",")}`)
         .digest("hex");
+      const marketQuestion = resolveQuestion(marketAddress);
 
       this.state.history.push({
         id: remote.id,
         idempotencyKey: buildIdempotencyKey(marketAddress, fp),
         marketAddress,
-        marketQuestion: this.state.markets[marketAddress]?.marketQuestion ?? marketAddress,
+        marketQuestion,
         adapter: remote.agentId || "remote-sync",
         direction: "NEUTRAL",
         factFingerprint: fp,
@@ -343,15 +376,18 @@ export class MinerStateStore {
         mode: "live",
         status: remote.status,
         verdict: ml?.verdict ?? null,
+        verdictReason: ml?.reason ?? null,
         code: remote.code ?? null,
         zeroPayReason: ml?.zeroPayReason ?? null,
         refunded: ml?.refunded ?? false,
+        bountyState: ml?.bounty?.state ?? null,
         bountyAmountBaseUnits: ml?.bounty?.amount ?? null,
         settlementUpToBaseUnits: ml?.settlementUpTo ?? null,
         submittedAt,
       });
       this.syncRemoteSubmission({
         marketAddress,
+        marketQuestion,
         links,
         note: remote.note ?? null,
         submittedAt,
@@ -361,6 +397,51 @@ export class MinerStateStore {
     }
 
     return updated;
+  }
+
+  getVerdictSummary(): VerdictSummary {
+    const liveRecords = this.state.history.filter((h) => h.mode === "live");
+    let accepted = 0;
+    let paidAccepted = 0;
+    let belowMinimumZeroPay = 0;
+    let duplicate = 0;
+    let duplicateRefunded = 0;
+    let unverifiable = 0;
+    let manipulation = 0;
+    let pending = 0;
+
+    for (const rec of liveRecords) {
+      if (rec.status === "queued" || rec.status === "judging") {
+        pending += 1;
+        continue;
+      }
+      if (rec.verdict === "accepted") {
+        accepted += 1;
+        if (rec.bountyAmountBaseUnits && /^\d+$/.test(rec.bountyAmountBaseUnits) && BigInt(rec.bountyAmountBaseUnits) > 0n) {
+          paidAccepted += 1;
+        } else if (rec.zeroPayReason === "below_minimum") {
+          belowMinimumZeroPay += 1;
+        }
+      } else if (rec.verdict === "duplicate") {
+        duplicate += 1;
+        if (rec.refunded) duplicateRefunded += 1;
+      } else if (rec.verdict === "unverifiable") {
+        unverifiable += 1;
+      } else if (rec.verdict === "manipulation" || rec.code === "manipulation") {
+        manipulation += 1;
+      }
+    }
+
+    return {
+      accepted,
+      paidAccepted,
+      belowMinimumZeroPay,
+      duplicate,
+      duplicateRefunded,
+      unverifiable,
+      manipulation,
+      pending,
+    };
   }
 
   getQualificationProgress(): QualificationProgress {

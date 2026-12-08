@@ -70,11 +70,25 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       if (!data.nextCursor || data.items.length === 0) break;
       cursor = data.nextCursor;
     }
-    const updated = stateStore.reconcileRemoteSubmissions(allItems);
+    let marketQuestionsByAddress: Record<string, string> | undefined;
+    try {
+      const catalog = await fetchCompetitionMarkets({
+        siteUrl: config.competitionSiteUrl,
+        fixturePath: config.fixturePath,
+        timeoutMs: config.httpTimeoutMs,
+      });
+      marketQuestionsByAddress = Object.fromEntries(
+        catalog.map((m) => [m.address.toLowerCase(), m.question]),
+      );
+    } catch {
+      // Best-effort catalog question enrichment; proceed with submission reconciliation if offline.
+    }
+    const updated = stateStore.reconcileRemoteSubmissions(allItems, marketQuestionsByAddress);
     await stateStore.save();
     const progress = stateStore.getQualificationProgress();
+    const verdicts = stateStore.getVerdictSummary();
     if (config.jsonOutput) {
-      console.log(JSON.stringify({ updated, remoteCount: allItems.length, progress }, null, 2));
+      console.log(JSON.stringify({ updated, remoteCount: allItems.length, progress, verdicts }, null, 2));
       return;
     }
     console.log(`Synced ${updated} audit record(s) from ${allItems.length} remote submission(s).`);
@@ -83,14 +97,20 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         `${progress.judgedSubmissions}/${progress.minJudgedSubmissions} judged, ` +
         `qualified=${progress.qualified}, bounties=$${progress.totalBountyUsdc.toFixed(4)} USDC`,
     );
+    console.log(
+      `Verdicts: accepted=${verdicts.accepted} (paid=${verdicts.paidAccepted}, below_minimum=${verdicts.belowMinimumZeroPay}), ` +
+        `duplicate=${verdicts.duplicate} (refunded=${verdicts.duplicateRefunded}), ` +
+        `unverifiable=${verdicts.unverifiable}, manipulation=${verdicts.manipulation}, pending=${verdicts.pending}`,
+    );
     return;
   }
 
   if (config.mode === "status") {
     const progress = stateStore.getQualificationProgress();
+    const verdicts = stateStore.getVerdictSummary();
     const snapshot = stateStore.getSnapshot();
     if (config.jsonOutput) {
-      console.log(JSON.stringify({ progress, markets: snapshot.markets, recentHistory: snapshot.history.slice(-10) }, null, 2));
+      console.log(JSON.stringify({ progress, verdicts, markets: snapshot.markets, recentHistory: snapshot.history.slice(-10) }, null, 2));
       return;
     }
     console.log("=== Delphi Evidence Miner Status ===");
@@ -98,6 +118,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       `Qualification: ${progress.distinctMarkets}/${progress.minDistinctMarkets} markets, ` +
         `${progress.judgedSubmissions}/${progress.minJudgedSubmissions} judged, ` +
         `qualified=${progress.qualified}, bounties=$${progress.totalBountyUsdc.toFixed(4)} USDC`,
+    );
+    console.log(
+      `Verdicts: accepted=${verdicts.accepted} (paid=${verdicts.paidAccepted}, below_minimum=${verdicts.belowMinimumZeroPay}), ` +
+        `duplicate=${verdicts.duplicate} (refunded=${verdicts.duplicateRefunded}), ` +
+        `unverifiable=${verdicts.unverifiable}, manipulation=${verdicts.manipulation}, pending=${verdicts.pending}`,
     );
     console.log(`Tracked markets: ${Object.keys(snapshot.markets).length} | Total audit records: ${snapshot.history.length}`);
     for (const m of Object.values(snapshot.markets)) {

@@ -56,26 +56,31 @@ function mkGoodCandidate(overrides: Partial<EvidenceCandidate> = {}): EvidenceCa
 }
 
 describe("verifier", () => {
-  it("validates public HTTPS URLs and rejects unsafe/placeholder URLs", () => {
+  it("validates public HTTPS URLs and rejects unsafe/placeholder or judge-blocked URLs", () => {
     expect(validateSourceUrl("https://api.water.noaa.gov/nwps/v1/gauges/EADM7/stageflow").valid).toBe(true);
     expect(validateSourceUrl("http://water.noaa.gov/gauges/eadm7").valid).toBe(false);
     expect(validateSourceUrl("https://localhost/test").valid).toBe(false);
     expect(validateSourceUrl("https://192.168.1.1/api").valid).toBe(false);
     expect(validateSourceUrl("https://example.com/fake-report").valid).toBe(false);
     expect(validateSourceUrl("not-a-url").valid).toBe(false);
+    const lq = validateSourceUrl(
+      "https://liquipedia.net/counterstrike/api.php?action=parse&page=PGL/2026/Singapore&format=json",
+    );
+    expect(lq.valid).toBe(false);
+    expect(lq.reason).toContain("unverifiable");
   });
 
-  it("falls back from HEAD 405 to GET 200 during live reachability verification", async () => {
+  it("falls back from HEAD 404/405 to GET 200 during live reachability verification", async () => {
     const calls: string[] = [];
     const mockFetch: typeof fetch = async (_input, init) => {
       calls.push(init?.method ?? "GET");
       if (init?.method === "HEAD") {
-        return new Response(null, { status: 405 });
+        return new Response(null, { status: 404 });
       }
       return new Response("ok", { status: 200, headers: { "content-type": "application/json" } });
     };
 
-    const res = await probeUrlReachable("https://api.water.noaa.gov/nwps/v1/gauges/EADM7/stageflow", {
+    const res = await probeUrlReachable("https://data.elexon.co.uk/bmrs/api/v1/forecast/demand/daily?format=json", {
       fetchFn: mockFetch,
     });
     expect(res.valid).toBe(true);
