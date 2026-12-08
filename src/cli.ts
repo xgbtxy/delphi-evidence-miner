@@ -62,15 +62,22 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
   if (config.mode === "sync") {
     const client = createDelphiEvidenceClient(config);
-    const { data } = await client.listSubmissions({ limit: 50 });
-    const updated = stateStore.reconcileRemoteSubmissions(data.items as never[]);
+    const allItems: never[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const { data } = await client.listSubmissions({ limit: 50, ...(cursor ? { cursor } : {}) });
+      allItems.push(...(data.items as never[]));
+      if (!data.nextCursor || data.items.length === 0) break;
+      cursor = data.nextCursor;
+    }
+    const updated = stateStore.reconcileRemoteSubmissions(allItems);
     await stateStore.save();
     const progress = stateStore.getQualificationProgress();
     if (config.jsonOutput) {
-      console.log(JSON.stringify({ updated, remoteCount: data.items.length, progress }, null, 2));
+      console.log(JSON.stringify({ updated, remoteCount: allItems.length, progress }, null, 2));
       return;
     }
-    console.log(`Synced ${updated} audit record(s) from ${data.items.length} remote submission(s).`);
+    console.log(`Synced ${updated} audit record(s) from ${allItems.length} remote submission(s).`);
     console.log(
       `Qualification: ${progress.distinctMarkets}/${progress.minDistinctMarkets} markets, ` +
         `${progress.judgedSubmissions}/${progress.minJudgedSubmissions} judged, ` +

@@ -255,11 +255,16 @@ export class MinerStateStore {
 
   /**
    * Reconciles live statuses, verdicts, bounties, and refunded duplicate slots from
-   * `GET /v1/submissions` into existing local audit history records.
+   * `GET /v1/submissions` into local audit history (updating existing records and
+   * backfilling any remote submissions missing from local state).
    */
   reconcileRemoteSubmissions(
     remoteItems: Array<{
       id: string;
+      createdAt?: string;
+      agentId?: string | null;
+      note?: string | null;
+      links?: string[];
       status: string;
       code?: string | null;
       markets?: Array<{
@@ -275,6 +280,8 @@ export class MinerStateStore {
   ): number {
     let updated = 0;
     const byId = new Map(remoteItems.map((item) => [item.id, item]));
+    const existingIds = new Set(this.state.history.map((h) => h.id));
+
     for (const rec of this.state.history) {
       const remote = byId.get(rec.id);
       if (!remote) continue;
@@ -309,6 +316,50 @@ export class MinerStateStore {
         updated += 1;
       }
     }
+
+    for (const remote of remoteItems) {
+      if (existingIds.has(remote.id)) continue;
+      const ml = remote.markets?.[0];
+      const marketAddress = (ml?.marketAddress ?? "").toLowerCase();
+      if (!marketAddress) continue;
+      const note = remote.note ?? "";
+      const links = Array.isArray(remote.links) ? [...remote.links] : [];
+      const submittedAt = remote.createdAt ?? new Date().toISOString();
+      const fp = createHash("sha256")
+        .update(`${marketAddress}:${note.trim().toLowerCase()}:${links.join(",")}`)
+        .digest("hex");
+
+      this.state.history.push({
+        id: remote.id,
+        idempotencyKey: buildIdempotencyKey(marketAddress, fp),
+        marketAddress,
+        marketQuestion: this.state.markets[marketAddress]?.marketQuestion ?? marketAddress,
+        adapter: remote.agentId || "remote-sync",
+        direction: "NEUTRAL",
+        factFingerprint: fp,
+        links,
+        notePreview: note.slice(0, 220),
+        qualityScore: 0,
+        mode: "live",
+        status: remote.status,
+        verdict: ml?.verdict ?? null,
+        code: remote.code ?? null,
+        zeroPayReason: ml?.zeroPayReason ?? null,
+        refunded: ml?.refunded ?? false,
+        bountyAmountBaseUnits: ml?.bounty?.amount ?? null,
+        settlementUpToBaseUnits: ml?.settlementUpTo ?? null,
+        submittedAt,
+      });
+      this.syncRemoteSubmission({
+        marketAddress,
+        links,
+        note: remote.note ?? null,
+        submittedAt,
+      });
+      existingIds.add(remote.id);
+      updated += 1;
+    }
+
     return updated;
   }
 

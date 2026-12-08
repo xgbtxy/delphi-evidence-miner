@@ -257,5 +257,29 @@ describe("MinerStateStore conflict & dedupe guard", () => {
     expect(snap.history[1]?.code).toBe("manipulation");
     expect(store.getQualificationProgress().judgedSubmissions).toBe(1);
     expect(store.getQualificationProgress().totalBountyUsdc).toBe(1.25);
+
+    // Backfills remote submissions that originated outside this local store
+    const MARKET_B = "0x0000000000000000000000000000000000000099";
+    const backfilled = store.reconcileRemoteSubmissions([
+      {
+        id: "sub-remote-new",
+        createdAt: "2026-12-08T01:00:00Z",
+        note: "Remote telemetry note",
+        links: ["https://api.water.noaa.gov/nwps/v1/gauges/VCKM6/stageflow"],
+        status: "judged",
+        markets: [
+          {
+            marketAddress: MARKET_B,
+            verdict: "accepted",
+            bounty: { amount: "750000", state: "paid" },
+            settlementUpTo: "2000000",
+          },
+        ],
+      },
+    ]);
+    expect(backfilled).toBe(1);
+    expect(store.getMarket(MARKET_B)?.submissionCount).toBe(1);
+    expect(store.getQualificationProgress().judgedSubmissions).toBe(2);
+    expect(store.getQualificationProgress().totalBountyUsdc).toBe(2);
   });
 });
