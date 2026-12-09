@@ -12,6 +12,7 @@ import {
   matchAdaptersForMarket,
   mineEvidenceForMarket,
 } from "../src/sources/index.js";
+import { extractHtmlTitleAndDatedSnippet } from "../src/sources/primary-datasource.js";
 import { assessInformationGain, runEvidenceMiner } from "../src/submitter.js";
 import type { CompetitionMarket, EvidenceCandidate } from "../src/types.js";
 import {
@@ -672,6 +673,106 @@ describe("Wave 4 new zero-key official adapters", () => {
       expect(wave4Report.wouldSubmitCount).toBe(1);
       expect(wave4Report.evaluations[0]?.ranked.market.address).toBe(`0x${"23".padStart(40, "0")}`);
       expect(wave4Report.evaluations[0]?.action).toBe("would_submit_dry_run");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("strips large <script>/<style>/<svg> prefixes in primary-datasource before 60KB truncation and preserves concurrency=4 order", async () => {
+    const bigHead = `<style>${"body{color:#000}".repeat(4500)}</style><script>${"var x=1;".repeat(6000)}</script><svg>${"<path d='M0 0'/>".repeat(3000)}</svg>`;
+    expect(bigHead.length).toBeGreaterThan(120_000);
+    const bigHtml = `<html><head><title>Fuel Update</title>${bigHead}</head><body><p>December 03, 2026 - E10 RON 95-III ceiling cut to 18,580 VND/litre.</p></body></html>`;
+
+    const extracted = extractHtmlTitleAndDatedSnippet(bigHtml);
+    expect(extracted.title).toBe("Fuel Update");
+    expect(extracted.foundDate).toBe("December 03, 2026");
+    expect(extracted.datedSnippet).toContain("18,580 VND/litre");
+
+    const hugeUnclosed = `${" ".repeat(1_049_000)}<script>2026-12-09`;
+    expect(extractHtmlTitleAndDatedSnippet(hugeUnclosed).datedSnippet).toBeUndefined();
+
+    const dir = await mkdtemp(join(tmpdir(), "delphi-conc-"));
+    try {
+      const fixtureFile = join(dir, "conc-markets.json");
+      const markets: CompetitionMarket[] = Array.from({ length: 8 }, (_, idx) =>
+        mkMarket({
+          address: `0x${String(idx + 1).padStart(40, "0")}`,
+          question: `Will NWS gauge CIRI2 read >= 17.5 ft on market #${idx + 1}?`,
+          category: "weather_energy_crops",
+          odds: { yes: 0.5, no: 0.5 },
+          potsRemaining: { judgement: `${20_000_000 - idx * 100_000}`, settlement: "30000000" },
+          listedAt: "2026-12-09T03:30:00Z",
+          dataSources: ["https://water.noaa.gov/gauges/ciri2"],
+        }),
+      );
+      await writeFile(fixtureFile, JSON.stringify(markets), "utf8");
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const cfg = loadConfig(
+        [
+          "--dry-run",
+          "--max-submits",
+          "2",
+          "--min-edge",
+          "0.12",
+          "--no-url-verify",
+          "--fixture",
+          fixtureFile,
+          "--state-file",
+          join(dir, "state.json"),
+        ],
+        {},
+        true,
+      );
+
+      const report = await runEvidenceMiner(cfg, {
+        nowMs: NOW,
+        mineFn: async (m) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 20));
+          inFlight -= 1;
+          const idxNum = Number(m.address.slice(-2));
+          const pass = idxNum === 5 || idxNum === 7;
+          return {
+            marketAddress: m.address,
+            marketQuestion: m.question,
+            adapter: "noaa-hydrology",
+            direction: "YES",
+            observedAt: "2026-12-09T03:50:00Z",
+            factDate: "2026-12-09",
+            summary: `Gauge reading for ${m.address}`,
+            note: `As of 2026-12-09 (2026-12-09T03:50:00Z): Official NOAA NWPS gauge reports 19.4 ft vs 17.5 ft.`,
+            links: ["https://api.water.noaa.gov/nwps/v1/gauges/CIRI2"],
+            dataPoints: [
+              {
+                label: "Observed stage",
+                value: 19.4,
+                unit: "ft",
+                threshold: 17.5,
+                observedAt: "2026-12-09T03:50:00Z",
+                sourceUrl: "https://api.water.noaa.gov/nwps/v1/gauges/CIRI2",
+              },
+            ],
+            sourceAuthority: "primary_official",
+            confidence: 0.9,
+            impliedYesProbability: pass ? 0.92 : 0.54,
+            factFingerprint: `fp-${m.address}`,
+          };
+        },
+      });
+
+      expect(maxInFlight).toBe(4);
+      expect(report.evaluatedCount).toBe(7);
+      expect(report.wouldSubmitCount).toBe(2);
+      expect(report.evaluations.map((e) => Number(e.ranked.market.address.slice(-2)))).toEqual([
+        1, 2, 3, 4, 5, 6, 7,
+      ]);
+      expect(report.evaluations.slice(0, 4).every((e) => e.action === "skipped_low_information")).toBe(true);
+      expect(report.evaluations[4]?.action).toBe("would_submit_dry_run");
+      expect(report.evaluations[5]?.action).toBe("skipped_low_information");
+      expect(report.evaluations[6]?.action).toBe("would_submit_dry_run");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

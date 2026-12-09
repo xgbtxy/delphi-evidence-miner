@@ -140,6 +140,47 @@ function summarizeRemoteNoteOverlap(
 
 /** Adapters whose output is a generic page/JSON excerpt of the market's own resolution source. */
 const GENERIC_FALLBACK_ADAPTERS = new Set(["primary-datasource"]);
+const MINING_CONCURRENCY = 4;
+
+function mergeManualAttachments(
+  mined: EvidenceCandidate | null,
+  market: CompetitionMarket,
+  loadedAttachments: EvidenceFileAttachment[] | undefined,
+  manualDirection: EvidenceCandidate["direction"] | undefined,
+  nowMs: number,
+): EvidenceCandidate | null {
+  if (!loadedAttachments || loadedAttachments.length === 0) {
+    return mined;
+  }
+  if (mined && !GENERIC_FALLBACK_ADAPTERS.has(mined.adapter)) {
+    const effectiveDirection = manualDirection ?? mined.direction;
+    const noteSlot = mined.note.trim().length > 0 ? 1 : 0;
+    const maxLinksAllowed = Math.max(0, MAX_SUBMISSION_ITEMS - noteSlot - loadedAttachments.length);
+    const trimmedLinks = mined.links.slice(0, maxLinksAllowed);
+    return {
+      ...mined,
+      direction: effectiveDirection,
+      links: trimmedLinks,
+      files: loadedAttachments,
+      factFingerprint: computeFactFingerprint({
+        marketAddress: mined.marketAddress,
+        direction: effectiveDirection,
+        factDate: mined.factDate,
+        summary: mined.summary,
+        links: trimmedLinks,
+        fileDigests: loadedAttachments.map((f) => f.sha256 ?? `${f.name}:${f.sizeBytes}`),
+      }),
+    };
+  }
+  return buildCuratedCandidate({
+    market,
+    note: "",
+    links: [],
+    files: loadedAttachments,
+    direction: manualDirection ?? "NEUTRAL",
+    nowMs,
+  });
+}
 
 /**
  * Returns a skip reason when an auto-mined candidate carries no information the forecaster has not
@@ -378,72 +419,61 @@ export async function runEvidenceMiner(
     prioritizedMarkets.length,
     Math.max(specializedMarkets.length, config.maxSubmissionsPerRun * 10, 30),
   );
+  const hasManualTextOrLinks =
+    resolvedManualNote !== undefined || Boolean(config.manualLinks?.length);
+  const hasManualAttachments = Boolean(loadedAttachments && loadedAttachments.length > 0);
+  const isCurated = hasManualTextOrLinks || hasManualAttachments;
   let acceptedThisRun = 0;
+  let stopScan = false;
 
-  for (let i = 0; i < scanBudget && acceptedThisRun < remainingHourlySubmits; i++) {
-    const ranked = prioritizedMarkets[i]!;
-    report.evaluatedCount += 1;
-
-    let candidate: EvidenceCandidate | null;
-    const hasManualTextOrLinks =
-      resolvedManualNote !== undefined || Boolean(config.manualLinks?.length);
-    const hasManualAttachments = Boolean(loadedAttachments && loadedAttachments.length > 0);
-    const isCurated = hasManualTextOrLinks || hasManualAttachments;
-
-    if (hasManualTextOrLinks) {
-      candidate = buildCuratedCandidate({
-        market: ranked.market,
-        note: resolvedManualNote ?? "",
-        links: config.manualLinks ?? [],
-        files: loadedAttachments,
-        direction: config.manualDirection ?? "NEUTRAL",
-        nowMs,
-      });
-    } else {
-      const mined = deps.mineFn
-        ? await deps.mineFn(ranked.market)
-        : await mineEvidenceForMarket(ranked.market, {
-            fetchFn: deps.fetchFn,
-            timeoutMs: config.httpTimeoutMs,
-            nowMs,
-          });
-      if (hasManualAttachments && loadedAttachments) {
-        if (mined && !GENERIC_FALLBACK_ADAPTERS.has(mined.adapter)) {
-          const effectiveDirection = config.manualDirection ?? mined.direction;
-          const noteSlot = mined.note.trim().length > 0 ? 1 : 0;
-          const maxLinksAllowed = Math.max(
-            0,
-            MAX_SUBMISSION_ITEMS - noteSlot - loadedAttachments.length,
-          );
-          const trimmedLinks = mined.links.slice(0, maxLinksAllowed);
-          candidate = {
-            ...mined,
-            direction: effectiveDirection,
-            links: trimmedLinks,
-            files: loadedAttachments,
-            factFingerprint: computeFactFingerprint({
-              marketAddress: mined.marketAddress,
-              direction: effectiveDirection,
-              factDate: mined.factDate,
-              summary: mined.summary,
-              links: trimmedLinks,
-              fileDigests: loadedAttachments.map((f) => f.sha256 ?? `${f.name}:${f.sizeBytes}`),
-            }),
-          };
-        } else {
-          candidate = buildCuratedCandidate({
+  for (
+    let batchStart = 0;
+    batchStart < scanBudget && acceptedThisRun < remainingHourlySubmits && !stopScan;
+    batchStart += MINING_CONCURRENCY
+  ) {
+    const batchEnd = Math.min(scanBudget, batchStart + MINING_CONCURRENCY);
+    const batchMarkets = prioritizedMarkets.slice(batchStart, batchEnd);
+    const batchSettled = await Promise.allSettled(
+      batchMarkets.map(async (ranked) => {
+        if (hasManualTextOrLinks) {
+          return buildCuratedCandidate({
             market: ranked.market,
-            note: "",
-            links: [],
+            note: resolvedManualNote ?? "",
+            links: config.manualLinks ?? [],
             files: loadedAttachments,
             direction: config.manualDirection ?? "NEUTRAL",
             nowMs,
           });
         }
-      } else {
-        candidate = mined;
+        const mined = deps.mineFn
+          ? await deps.mineFn(ranked.market)
+          : await mineEvidenceForMarket(ranked.market, {
+              fetchFn: deps.fetchFn,
+              timeoutMs: config.httpTimeoutMs,
+              nowMs,
+            });
+        return mergeManualAttachments(
+          mined,
+          ranked.market,
+          loadedAttachments,
+          config.manualDirection,
+          nowMs,
+        );
+      }),
+    );
+
+    for (
+      let offset = 0;
+      offset < batchMarkets.length && acceptedThisRun < remainingHourlySubmits && !stopScan;
+      offset++
+    ) {
+      const ranked = batchMarkets[offset]!;
+      const outcome = batchSettled[offset]!;
+      if (outcome.status === "rejected") {
+        throw outcome.reason;
       }
-    }
+      const candidate = outcome.value ?? null;
+      report.evaluatedCount += 1;
 
     if (!candidate) {
       report.evaluations.push({
@@ -659,33 +689,36 @@ export async function runEvidenceMiner(
         await new Promise((r) => setTimeout(r, config.submitDelayMs));
       }
     } catch (err) {
-      if (err instanceof TermsNotAcceptedError) {
-        report.termsRequired = err.terms;
-        report.evaluations.push({
-          ranked,
-          candidate,
-          verification,
-          score,
-          action: "error_api",
-          detail: `Terms not accepted: read ${err.terms.url} and set ACCEPT_TERMS=${err.terms.version}.`,
-        });
-        break;
-      }
-      if (err instanceof EvidenceApiError) {
-        report.evaluations.push({
-          ranked,
-          candidate,
-          verification,
-          score,
-          action: "error_api",
-          detail: `EvidenceApiError ${err.status} (${err.code}${err.limit ? `/${err.limit}` : ""}): ${err.message} [req=${err.requestId ?? "n/a"}]`,
-        });
-        if (err.code === "rate_limited" || err.code === "unauthorized" || err.code === "forbidden") {
+        if (err instanceof TermsNotAcceptedError) {
+          report.termsRequired = err.terms;
+          report.evaluations.push({
+            ranked,
+            candidate,
+            verification,
+            score,
+            action: "error_api",
+            detail: `Terms not accepted: read ${err.terms.url} and set ACCEPT_TERMS=${err.terms.version}.`,
+          });
+          stopScan = true;
           break;
         }
-        continue;
+        if (err instanceof EvidenceApiError) {
+          report.evaluations.push({
+            ranked,
+            candidate,
+            verification,
+            score,
+            action: "error_api",
+            detail: `EvidenceApiError ${err.status} (${err.code}${err.limit ? `/${err.limit}` : ""}): ${err.message} [req=${err.requestId ?? "n/a"}]`,
+          });
+          if (err.code === "rate_limited" || err.code === "unauthorized" || err.code === "forbidden") {
+            stopScan = true;
+            break;
+          }
+          continue;
+        }
+        throw err;
       }
-      throw err;
     }
   }
 

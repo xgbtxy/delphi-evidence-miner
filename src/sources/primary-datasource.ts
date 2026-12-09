@@ -14,22 +14,61 @@ interface WikiSiteinfoResponse {
   };
 }
 
-export function extractHtmlTitleAndDatedSnippet(html: string): {
-  title?: string;
-  datedSnippet?: string;
-  foundDate?: string;
-} {
-  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch?.[1]?.replace(/\s+/g, " ").trim().slice(0, 160);
+const MAX_RAW_HTML_CHARS = 1_048_576;
+const MAX_CLEAN_TEXT_CHARS = 60_000;
 
-  const text = html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+async function readTextUpToLimit(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) {
+    return (await res.text()).slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let out = "";
+  let bytesRead = 0;
+  try {
+    while (bytesRead < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - bytesRead;
+      if (value.byteLength <= remaining) {
+        out += decoder.decode(value, { stream: true });
+        bytesRead += value.byteLength;
+      } else {
+        out += decoder.decode(value.subarray(0, remaining), { stream: true });
+        bytesRead += remaining;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+    out += decoder.decode();
+    return out;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** Lightweight dependency-free HTML text extraction bounded to 1 MB raw input before 60 KB text cap. */
+export function stripHtmlToText(rawHtml: string): string {
+  return rawHtml
+    .slice(0, MAX_RAW_HTML_CHARS)
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style|svg|noscript)(?=[\s>])[\s\S]*?(?:<\/\1>|$)/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function extractHtmlTitleAndDatedSnippet(html: string): {
+  title?: string;
+  datedSnippet?: string;
+  foundDate?: string;
+} {
+  const titleMatch = html.slice(0, MAX_RAW_HTML_CHARS).match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch?.[1]?.replace(/\s+/g, " ").trim().slice(0, 160);
+
+  const text = stripHtmlToText(html).slice(0, MAX_CLEAN_TEXT_CHARS);
 
   // Look for a recent 2026 dated sentence or release figure in official text
   const datePatterns = [
@@ -341,19 +380,24 @@ export async function minePrimaryDataSourceEvidence(
           Accept: "application/json, text/html, application/rss+xml, text/plain;q=0.9",
           "User-Agent": "DelphiEvidenceMiner/0.1.0 (+https://github.com/xgbtxy/delphi-evidence-miner)",
         },
-        signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 4500)),
+        signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 8000)),
       });
       if (!res.ok) continue;
 
       const contentType = res.headers.get("content-type") ?? "";
-      const body = (await res.text()).slice(0, 60_000);
+      const isJson = contentType.includes("json");
+      const rawText = await readTextUpToLimit(
+        res,
+        isJson ? MAX_CLEAN_TEXT_CHARS : MAX_RAW_HTML_CHARS,
+      );
       const nowIso = new Date(ctx.nowMs).toISOString();
       const factDate = nowIso.slice(0, 10);
 
       let extractedSummary = "";
       const dataPoints: QuantDataPoint[] = [];
 
-      if (contentType.includes("json")) {
+      if (isJson) {
+        const body = rawText.slice(0, MAX_CLEAN_TEXT_CHARS);
         const trimmed = body.replace(/\s+/g, " ").slice(0, 260);
         extractedSummary = `Authoritative JSON endpoint ${url} returned HTTP 200 payload excerpt: ${trimmed}`;
         dataPoints.push({
@@ -364,7 +408,7 @@ export async function minePrimaryDataSourceEvidence(
           sourceUrl: url,
         });
       } else {
-        const { title, datedSnippet, foundDate } = extractHtmlTitleAndDatedSnippet(body);
+        const { title, datedSnippet, foundDate } = extractHtmlTitleAndDatedSnippet(rawText);
         // Only produce a candidate if we actually extracted a dated 2026 snippet (avoids empty boilerplate!)
         if (!datedSnippet || !foundDate) {
           continue;
