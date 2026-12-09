@@ -5,6 +5,7 @@ import {
   mineAviationWeatherEvidence,
 } from "./aviation-weather.js";
 import { matchesCryptoMarket, mineCryptoEvidence } from "./crypto-macro.js";
+import { matchesElexonBmrs, mineElexonBmrsEvidence } from "./elexon-bmrs.js";
 import {
   matchesNoaaHydrology,
   mineNoaaHydrologyEvidence,
@@ -21,6 +22,7 @@ import {
   mineSoftwareReleaseEvidence,
 } from "./software-releases.js";
 import { matchesSpaceWeather, mineSpaceWeatherEvidence } from "./space-weather.js";
+import { matchesUsdmDrought, mineUsdmDroughtEvidence } from "./usdm-drought.js";
 
 export interface SourceAdapter {
   name: string;
@@ -58,6 +60,16 @@ export const SOURCE_ADAPTERS: readonly SourceAdapter[] = [
     name: "nws-climate-volcano",
     matches: matchesNwsClimateOrVolcano,
     mine: mineNwsClimateOrVolcanoEvidence,
+  },
+  {
+    name: "elexon-bmrs",
+    matches: matchesElexonBmrs,
+    mine: mineElexonBmrsEvidence,
+  },
+  {
+    name: "usdm-drought",
+    matches: matchesUsdmDrought,
+    mine: mineUsdmDroughtEvidence,
   },
   {
     name: "crypto-spot",

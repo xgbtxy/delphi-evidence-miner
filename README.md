@@ -14,7 +14,9 @@ Production-ready, zero-private-key autonomous evidence-mining agent for **Gensyn
   - **WSV PEGELONLINE (`pegelonline.wsv.de`)**: Real-time Rhine/German waterways gauge level (`W`) + 48h trend & damped trajectory.
   - **NOAA AviationWeather.gov + Open-Meteo NWP**: Live station METAR telemetry + coordinate-matched hourly NWP temperature forecasts.
   - **NOAA SWPC Space Weather (`services.swpc.noaa.gov`)**: Live 3-hour Planetary K-index JSON + 3-Day Geomagnetic Forecast table parser.
-  - **Software Releases & Standards**: Official `nodejs.org/dist/index.json`, `go.dev/dl/?mode=json`, and GitHub Releases API (`api.github.com/repos/.../releases`) with semver comparison and release-cadence stats.
+  - **Software Releases & Standards**: Official `nodejs.org/dist/index.json`, `go.dev/dl/?mode=json`, `updates.drupal.org/release-history/drupal/current` XML, and GitHub Releases API (`api.github.com/repos/.../releases`) with semver comparison and release-cadence stats.
+  - **Elexon BMRS UK Grid Telemetry (`data.elexon.co.uk`)**: Live GB National Demand Forecast (`NDF`) peak by target settlement date + real-time `INDO` / `ITSDO` outturn demand.
+  - **US Drought Monitor (`usdmdataservices.unl.edu`)**: Official 50-state + DC/PR FIPS `D0+`–`D4` cumulative drought severity area percentages with 1-week and 4-week trajectory deltas.
   - **NWS Climate & USGS HVO Volcano Hazards**: Official `api.weather.gov` gridpoint forecasts and `volcanoes.usgs.gov` HANS API telemetry.
   - **Crypto Spot & Macro + Internal Cross-Market Calibration**: Live Binance/CoinGecko public tickers and FRED CSV series. Optional Polymarket Gamma implied-odds checks are strictly restricted to internal calibration metadata and **never** submitted as standalone evidence (per Delphi's Sell Information guidelines).
   - **Authoritative `dataSources` Fallback**: MediaWiki Siteinfo JSON API and strict dated-record extraction directly from each market's official `dataSources` URLs. Never fabricates URLs or quotes.
@@ -77,6 +79,8 @@ npm run mine:dry -- --max-submits 5
 | `--sync` | Reconcile remote account submissions and verdicts from `GET /v1/submissions` into local state. |
 | `--status` | Shows local state locks, submission audit count, and competition qualification progress. |
 | `--max-submits <n>` | Maximum submissions to evaluate/send per run (default `5`). |
+| `--max-age-hours <h>` | Restrict discovery to markets listed within the last `<h>` hours (prevents burning slots on stale markets). |
+| `--fresh-only` | Shorthand for `--max-age-hours 2` for newly listed Wave first-kill sniping. |
 | `--min-score <0..1>` | Minimum quality & information-gain threshold (default `0.62`). |
 | `--market <0x...>` | Target a single market contract address. |
 | `--category <name>` | Filter markets by category (e.g. `weather_energy_crops`, `releases_standards`). |

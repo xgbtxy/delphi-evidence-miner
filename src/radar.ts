@@ -235,6 +235,14 @@ export function buildMarketRadar(
   };
 }
 
+function summarizeResolutionCriteria(criteria: string | undefined, maxLen = 180): string {
+  if (!criteria) return "(none)";
+  const singleLine = criteria.replace(/\s+/g, " ").trim();
+  if (!singleLine) return "(none)";
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, maxLen - 3).trimEnd()}...`;
+}
+
 export function formatRadarText(report: RadarReport, limit = 12): string {
   const lines: string[] = [];
   lines.push(
@@ -246,6 +254,33 @@ export function formatRadarText(report: RadarReport, limit = 12): string {
       `unsubmitted($15+ pot)=${report.highPot15PlusUnsubmittedCount}`,
   );
   lines.push("");
+
+  if (report.freshUnder6hCount > 0) {
+    const freshDossier = report.freshListings.filter((e) => e.isFreshUnder6h).slice(0, limit);
+    if (freshDossier.length > 0) {
+      lines.push(`--- [0] FRESH WAVE FIRST-KILL DOSSIER (<6h listed) ---`);
+      for (const e of freshDossier) {
+        const ageLabel =
+          e.listedAgeHours === null
+            ? "n/a"
+            : e.isFreshUnder1h
+              ? `${Math.round(e.listedAgeHours * 60)}m`
+              : `${e.listedAgeHours.toFixed(1)}h`;
+        const adaptersLabel = e.matchedAdapters.join(",");
+        lines.push(
+          `[age=${ageLabel}] pot=$${e.judgementPotRemainingUsdc.toFixed(2)}/$${e.judgementPotInitialUsdc.toFixed(0)} | ` +
+            `yes=${(e.market.odds.yes * 100).toFixed(1)}% (lev=${e.uncertaintyLeverage.toFixed(2)}) | ` +
+            `cutoff=${e.cutoffUtc} / ${e.cutoffCst} | ` +
+            `adapters=[${adaptersLabel}] | ${e.market.address}`,
+        );
+        lines.push(`  Q: ${e.market.question}`);
+        const topSources = (e.market.dataSources ?? []).filter(Boolean).slice(0, 3);
+        lines.push(`  Sources: ${topSources.length > 0 ? topSources.join(" | ") : "(none)"}`);
+        lines.push(`  Criteria: ${summarizeResolutionCriteria(e.market.resolutionCriteria, 180)}`);
+      }
+      lines.push("");
+    }
+  }
 
   lines.push(`--- [1] Newest Listed Markets (sorted by listedAt DESC + Judgement Pot) ---`);
   for (const e of report.freshListings.slice(0, limit)) {

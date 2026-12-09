@@ -338,6 +338,7 @@ export interface MinerConfig {
   oddsMax: number;
   minJudgementPotUsdc: number;
   minCutoffBufferMinutes: number;
+  maxMarketAgeHours?: number;
   waitForJudgement: boolean;
   verifyUrlsLive: boolean;
   submitDelayMs: number;

@@ -66,6 +66,10 @@ export function loadConfig(
   let manualDirection: EvidenceDirection | undefined;
   let radarUnsubmittedOnly = false;
   let radarHorizonHours = parseNumber(env.RADAR_HORIZON_HOURS, 48, "RADAR_HORIZON_HOURS");
+  let maxMarketAgeHours: number | undefined =
+    env.MAX_MARKET_AGE_HOURS !== undefined && env.MAX_MARKET_AGE_HOURS.trim() !== ""
+      ? parseNumber(env.MAX_MARKET_AGE_HOURS, 0, "MAX_MARKET_AGE_HOURS")
+      : undefined;
   let waitForJudgement = parseBool(env.WAIT_FOR_JUDGEMENT, false);
   let verifyUrlsLive = parseBool(env.VERIFY_URLS_LIVE, true);
   let submitDelayMs = parseNumber(env.SUBMIT_DELAY_MS, 0, "SUBMIT_DELAY_MS");
@@ -85,6 +89,10 @@ export function loadConfig(
       radarUnsubmittedOnly = true;
     } else if (arg === "--horizon-hours" && argv[i + 1]) {
       radarHorizonHours = parseNumber(argv[++i], radarHorizonHours, "--horizon-hours");
+    } else if (arg === "--max-age-hours" && argv[i + 1]) {
+      maxMarketAgeHours = parseNumber(argv[++i], 2, "--max-age-hours");
+    } else if (arg === "--fresh-only") {
+      maxMarketAgeHours = 2;
     } else if (arg === "--status") {
       mode = "status";
     } else if (arg === "--sync") {
@@ -166,6 +174,9 @@ export function loadConfig(
   if (oddsMin < 0 || oddsMax > 1 || oddsMin >= oddsMax) {
     throw new Error(`Invalid odds band [${oddsMin}, ${oddsMax}]: require 0 <= oddsMin < oddsMax <= 1`);
   }
+  if (maxMarketAgeHours !== undefined && maxMarketAgeHours <= 0) {
+    throw new Error(`Invalid maxMarketAgeHours (${maxMarketAgeHours}): must be > 0`);
+  }
 
   return {
     mode,
@@ -195,6 +206,7 @@ export function loadConfig(
       15,
       "MIN_CUTOFF_BUFFER_MINUTES",
     ),
+    maxMarketAgeHours,
     waitForJudgement,
     verifyUrlsLive,
     submitDelayMs: Math.max(0, Math.floor(submitDelayMs)),

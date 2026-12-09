@@ -65,6 +65,7 @@ export interface DiscoveryOptions {
   oddsMax: number;
   minJudgementPotUsdc: number;
   minCutoffBufferMinutes: number;
+  maxMarketAgeHours?: number;
   maxSubmissionsPerMarket: number;
   filterMarketAddress?: string;
   filterCategory?: string;
@@ -107,6 +108,13 @@ export function filterEligibleMarkets(
 
     const judgementRemaining = baseUnitsToUsdc(m.potsRemaining?.judgement ?? m.pots?.judgement);
     if (!targetAddr && judgementRemaining < opts.minJudgementPotUsdc) return false;
+
+    if (opts.maxMarketAgeHours !== undefined && !targetAddr) {
+      const listedMs = m.listedAt ? Date.parse(m.listedAt) : NaN;
+      if (!Number.isFinite(listedMs)) return false;
+      const ageHours = (now - listedMs) / 3_600_000;
+      if (ageHours > opts.maxMarketAgeHours) return false;
+    }
 
     if (opts.stateStore) {
       const marketState = opts.stateStore.getMarket(m.address);
@@ -163,13 +171,25 @@ export function rankMarkets(
     const diversityBonus =
       alreadySubmittedCount === 0 ? (distinctAlreadyCovered < 3 ? 0.25 : 0.12) : -0.1 * alreadySubmittedCount;
 
+    // Modest freshness boost for newly listed markets (<2h old) to favor Wave first-kill windows.
+    const listedMs = market.listedAt ? Date.parse(market.listedAt) : NaN;
+    const listedAgeHours = Number.isFinite(listedMs)
+      ? Math.max(0, (now - listedMs) / 3_600_000)
+      : null;
+    const freshnessBonus = listedAgeHours !== null && listedAgeHours < 2 ? 0.08 : 0;
+
     const evScore = Number(
-      (
-        potScore +
-        uncertaintyLeverage * 0.25 +
-        horizonScore * 0.12 +
-        adapterScore * 0.22 +
-        diversityBonus
+      Math.min(
+        1.5,
+        Math.max(
+          0,
+          potScore +
+            uncertaintyLeverage * 0.25 +
+            horizonScore * 0.12 +
+            adapterScore * 0.22 +
+            diversityBonus +
+            freshnessBonus,
+        ),
       ).toFixed(4),
     );
 
@@ -199,6 +219,7 @@ export function buildDiscoveryOptionsFromConfig(
     oddsMax: config.oddsMax,
     minJudgementPotUsdc: config.minJudgementPotUsdc,
     minCutoffBufferMinutes: config.minCutoffBufferMinutes,
+    maxMarketAgeHours: config.maxMarketAgeHours,
     maxSubmissionsPerMarket: config.maxSubmissionsPerMarket,
     filterMarketAddress: config.filterMarketAddress,
     filterCategory: config.filterCategory,
