@@ -450,6 +450,7 @@ export async function mineElexonBmrsEvidence(
   if (threshold !== undefined) {
     const marginMw = Math.round(refValue - threshold.thresholdMw);
     dataPoints.push({
+      derived: true,
       label: `${refIsForecast ? "NDF forecast peak" : `${metric} outturn`} gap vs ${formatMw(threshold.thresholdMw)} MW threshold`,
       value: formatSignedMw(marginMw),
       unit: "MW",

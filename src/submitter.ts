@@ -43,6 +43,7 @@ export interface CandidateEvaluation {
     | "skipped_no_evidence"
     | "skipped_verification_failed"
     | "skipped_below_quality_threshold"
+    | "skipped_low_information"
     | "blocked_conflict_or_dedupe"
     | "skipped_remote_entry_state"
     | "skipped_remote_duplicate"
@@ -135,6 +136,54 @@ function summarizeRemoteNoteOverlap(
     }
   }
   return false;
+}
+
+/** Adapters whose output is a generic page/JSON excerpt of the market's own resolution source. */
+const GENERIC_FALLBACK_ADAPTERS = new Set(["primary-datasource"]);
+
+/**
+ * Returns a skip reason when an auto-mined candidate carries no information the forecaster has not
+ * already priced, else `null`.
+ *
+ * - Generic `primary-datasource` excerpts (page boilerplate / payload length) never pass unless
+ *   `allowGenericFallback` is set.
+ * - Candidates must imply a probability that differs from the live market price by >= `minEdge`;
+ *   NEUTRAL status-quo snapshots ("v12.0.0 not yet listed") and data agreeing with the price are
+ *   presumed priced and only burn the market slot + hourly submit.
+ */
+export function assessInformationGain(
+  candidate: EvidenceCandidate,
+  market: CompetitionMarket,
+  config: Pick<MinerConfig, "minEdge" | "allowGenericFallback">,
+): string | null {
+  if (GENERIC_FALLBACK_ADAPTERS.has(candidate.adapter) && !config.allowGenericFallback) {
+    return `Generic ${candidate.adapter} excerpt of the market's own resolution source carries no unpriced information (use --allow-generic to override).`;
+  }
+  if (config.minEdge <= 0) return null;
+  if (candidate.direction === "NEUTRAL") {
+    return `Direction=NEUTRAL (no directional forecast delta) is presumed priced under --min-edge ${config.minEdge.toFixed(2)}.`;
+  }
+  const marketYes = market.odds?.yes;
+  if (typeof candidate.impliedYesProbability !== "number" || typeof marketYes !== "number") {
+    return `No implied probability (direction=${candidate.direction}): status-quo snapshot is presumed priced (min edge ${config.minEdge.toFixed(2)}).`;
+  }
+  const consistentDirection =
+    (candidate.direction === "YES" && candidate.impliedYesProbability >= 0.5) ||
+    (candidate.direction === "NO" && candidate.impliedYesProbability <= 0.5);
+  if (!consistentDirection) {
+    return `Contradictory directional edge: direction=${candidate.direction} does not align with implied=${candidate.impliedYesProbability.toFixed(3)}.`;
+  }
+  const signedEdge =
+    candidate.direction === "YES"
+      ? candidate.impliedYesProbability - marketYes
+      : marketYes - candidate.impliedYesProbability;
+  if (signedEdge <= 0) {
+    return `Contradictory directional edge ${signedEdge.toFixed(3)} <= 0 for direction=${candidate.direction} (implied=${candidate.impliedYesProbability.toFixed(3)} vs market=${marketYes.toFixed(3)}): evidence is weaker than the current market price.`;
+  }
+  if (signedEdge < config.minEdge) {
+    return `Edge ${signedEdge.toFixed(3)} < min ${config.minEdge.toFixed(2)} (implied=${candidate.impliedYesProbability.toFixed(3)} vs market=${marketYes.toFixed(3)}): evidence agrees with the price, presumed priced.`;
+  }
+  return null;
 }
 
 function buildCuratedCandidate(opts: {
@@ -308,12 +357,27 @@ export async function runEvidenceMiner(
     }
   }
 
-  // Evaluate top-ranked markets (prioritizing those with specialized real-time adapters first)
+  // Evaluate top-ranked markets: Wave first-kill (<2h unsubmitted specialized) first, then all specialized, then generic.
+  const isSpecialized = (r: RankedMarket): boolean =>
+    r.matchedAdapters.some((a) => a !== "primary-datasource");
+  const isFreshFirstKill = (r: RankedMarket): boolean => {
+    if (r.alreadySubmittedCount > 0 || !r.market.listedAt) return false;
+    const listedMs = Date.parse(r.market.listedAt);
+    const ageHours = (nowMs - listedMs) / 3_600_000;
+    return Number.isFinite(listedMs) && ageHours >= 0 && ageHours <= 2;
+  };
+  const specializedMarkets = rankedMarkets.filter(isSpecialized);
+  const genericMarkets = rankedMarkets.filter((r) => !isSpecialized(r));
   const prioritizedMarkets = [
-    ...rankedMarkets.filter((r) => r.matchedAdapters.some((a) => a !== "primary-datasource")),
-    ...rankedMarkets.filter((r) => !r.matchedAdapters.some((a) => a !== "primary-datasource")),
+    ...specializedMarkets.filter(isFreshFirstKill),
+    ...specializedMarkets.filter((r) => !isFreshFirstKill(r)),
+    ...genericMarkets,
   ];
-  const scanBudget = Math.min(prioritizedMarkets.length, Math.max(config.maxSubmissionsPerRun * 4, 15));
+  // Never truncate specialized-adapter markets on large 30-50 market Wave drops.
+  const scanBudget = Math.min(
+    prioritizedMarkets.length,
+    Math.max(specializedMarkets.length, config.maxSubmissionsPerRun * 10, 30),
+  );
   let acceptedThisRun = 0;
 
   for (let i = 0; i < scanBudget && acceptedThisRun < remainingHourlySubmits; i++) {
@@ -321,7 +385,12 @@ export async function runEvidenceMiner(
     report.evaluatedCount += 1;
 
     let candidate: EvidenceCandidate | null;
-    if (resolvedManualNote !== undefined || config.manualLinks?.length) {
+    const hasManualTextOrLinks =
+      resolvedManualNote !== undefined || Boolean(config.manualLinks?.length);
+    const hasManualAttachments = Boolean(loadedAttachments && loadedAttachments.length > 0);
+    const isCurated = hasManualTextOrLinks || hasManualAttachments;
+
+    if (hasManualTextOrLinks) {
       candidate = buildCuratedCandidate({
         market: ranked.market,
         note: resolvedManualNote ?? "",
@@ -338,26 +407,39 @@ export async function runEvidenceMiner(
             timeoutMs: config.httpTimeoutMs,
             nowMs,
           });
-      if (mined && loadedAttachments && loadedAttachments.length > 0) {
-        const noteSlot = mined.note.trim().length > 0 ? 1 : 0;
-        const maxLinksAllowed = Math.max(
-          0,
-          MAX_SUBMISSION_ITEMS - noteSlot - loadedAttachments.length,
-        );
-        const trimmedLinks = mined.links.slice(0, maxLinksAllowed);
-        candidate = {
-          ...mined,
-          links: trimmedLinks,
-          files: loadedAttachments,
-          factFingerprint: computeFactFingerprint({
-            marketAddress: mined.marketAddress,
-            direction: mined.direction,
-            factDate: mined.factDate,
-            summary: mined.summary,
+      if (hasManualAttachments && loadedAttachments) {
+        if (mined && !GENERIC_FALLBACK_ADAPTERS.has(mined.adapter)) {
+          const effectiveDirection = config.manualDirection ?? mined.direction;
+          const noteSlot = mined.note.trim().length > 0 ? 1 : 0;
+          const maxLinksAllowed = Math.max(
+            0,
+            MAX_SUBMISSION_ITEMS - noteSlot - loadedAttachments.length,
+          );
+          const trimmedLinks = mined.links.slice(0, maxLinksAllowed);
+          candidate = {
+            ...mined,
+            direction: effectiveDirection,
             links: trimmedLinks,
-            fileDigests: loadedAttachments.map((f) => f.sha256 ?? `${f.name}:${f.sizeBytes}`),
-          }),
-        };
+            files: loadedAttachments,
+            factFingerprint: computeFactFingerprint({
+              marketAddress: mined.marketAddress,
+              direction: effectiveDirection,
+              factDate: mined.factDate,
+              summary: mined.summary,
+              links: trimmedLinks,
+              fileDigests: loadedAttachments.map((f) => f.sha256 ?? `${f.name}:${f.sizeBytes}`),
+            }),
+          };
+        } else {
+          candidate = buildCuratedCandidate({
+            market: ranked.market,
+            note: "",
+            links: [],
+            files: loadedAttachments,
+            direction: config.manualDirection ?? "NEUTRAL",
+            nowMs,
+          });
+        }
       } else {
         candidate = mined;
       }
@@ -373,6 +455,22 @@ export async function runEvidenceMiner(
       continue;
     }
 
+    // Information-gain gate for auto-mined candidates (curated --note/--link/--files bypass it).
+    // 19/19 accepted auto submissions came back `below_minimum` with settlementUpTo="0": status-quo
+    // telemetry from the market's own resolution source is already priced by the forecaster.
+    if (!isCurated) {
+      const lowInfo = assessInformationGain(candidate, ranked.market, config);
+      if (lowInfo) {
+        report.evaluations.push({
+          ranked,
+          candidate,
+          action: "skipped_low_information",
+          detail: lowInfo,
+        });
+        continue;
+      }
+    }
+
     // Hard local state check: opposing direction block + duplicate fact block + per-market cap
     const guard = stateStore.checkSubmissionAllowed(candidate, effectivePerMarketCap);
     if (!guard.allowed) {
@@ -385,11 +483,12 @@ export async function runEvidenceMiner(
       continue;
     }
 
-    // Payload & verifiable HTTPS URL check
+    // Payload & verifiable HTTPS URL check (+ judge-visible figure grounding when live-verifying)
     const verification = await verifyCandidate(candidate, {
       verifyUrlsLive: config.verifyUrlsLive,
       fetchFn,
       timeoutMs: config.httpTimeoutMs,
+      judgeVisibleChars: config.judgeVisibleChars,
     });
     if (!verification.passed) {
       report.evaluations.push({
@@ -529,6 +628,7 @@ export async function runEvidenceMiner(
         status: finalResult.status,
         verdict: marketLine?.verdict ?? null,
         verdictReason: marketLine?.reason ?? null,
+        manipulationCategory: marketLine?.manipulationCategory ?? null,
         code: rawFinal.code ?? null,
         zeroPayReason: marketLine?.zeroPayReason ?? null,
         refunded: marketLine?.refunded ?? false,

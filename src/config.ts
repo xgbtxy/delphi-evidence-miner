@@ -73,6 +73,12 @@ export function loadConfig(
   let waitForJudgement = parseBool(env.WAIT_FOR_JUDGEMENT, false);
   let verifyUrlsLive = parseBool(env.VERIFY_URLS_LIVE, true);
   let submitDelayMs = parseNumber(env.SUBMIT_DELAY_MS, 0, "SUBMIT_DELAY_MS");
+  let minEdge = parseNumber(env.MIN_EDGE, 0.12, "MIN_EDGE");
+  let allowGenericFallback = parseBool(env.ALLOW_GENERIC_FALLBACK, false);
+  const judgeVisibleChars = Math.max(
+    4_000,
+    Math.floor(parseNumber(env.JUDGE_VISIBLE_CHARS, 60_000, "JUDGE_VISIBLE_CHARS")),
+  );
   let jsonOutput = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -107,6 +113,10 @@ export function loadConfig(
       jsonOutput = true;
     } else if (arg === "--max-submits" && argv[i + 1]) {
       maxSubmissionsPerRun = parseNumber(argv[++i], maxSubmissionsPerRun, "--max-submits");
+    } else if (arg === "--min-edge" && argv[i + 1]) {
+      minEdge = parseNumber(argv[++i], minEdge, "--min-edge");
+    } else if (arg === "--allow-generic") {
+      allowGenericFallback = true;
     } else if (arg === "--min-score" && argv[i + 1]) {
       minQualityScore = parseNumber(argv[++i], minQualityScore, "--min-score");
     } else if (arg === "--state-file" && argv[i + 1]) {
@@ -209,6 +219,9 @@ export function loadConfig(
     maxMarketAgeHours,
     waitForJudgement,
     verifyUrlsLive,
+    minEdge: Math.min(1, Math.max(0, minEdge)),
+    allowGenericFallback,
+    judgeVisibleChars,
     submitDelayMs: Math.max(0, Math.floor(submitDelayMs)),
     httpTimeoutMs: Math.max(2000, parseNumber(env.HTTP_TIMEOUT_MS, 10000, "HTTP_TIMEOUT_MS")),
     filterMarketAddress,

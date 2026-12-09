@@ -108,6 +108,7 @@ export async function minePegelonlineEvidence(
   ];
   if (slopeCmPerDay !== undefined) {
     dataPoints.push({
+      derived: true,
       label: "48h observed water level rate of change",
       value: slopeCmPerDay >= 0 ? `+${slopeCmPerDay}` : `${slopeCmPerDay}`,
       unit: "cm/day",
@@ -116,6 +117,7 @@ export async function minePegelonlineEvidence(
     });
     if (daysUntilTarget > 0) {
       dataPoints.push({
+        derived: true,
         label: `Damped hydrograph trend projection for ${targetDate ?? "target"}`,
         value: projectedCm,
         unit: "cm",

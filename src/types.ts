@@ -64,6 +64,12 @@ export interface QuantDataPoint {
   threshold?: string | number;
   observedAt: string;
   sourceUrl: string;
+  /**
+   * True when the value is computed locally (delta, margin, aggregate) and therefore does not
+   * appear verbatim in the linked source. Non-derived numeric values must be literally present in
+   * the judge-visible window of a linked source (anti `manipulation/unsupported_data` guard).
+   */
+  derived?: boolean;
 }
 
 export interface EvidenceFileAttachment {
@@ -194,6 +200,7 @@ export interface ExtendedEntryState extends EntryState {
 
 export interface ExtendedSubmissionMarket extends SubmissionMarket {
   refunded?: boolean;
+  manipulationCategory?: "instructions" | "unsupported_data" | "not_yet_happened" | "hidden_text" | string;
   bounty:
     | {
         amount: string;
@@ -219,6 +226,8 @@ export interface SubmissionAuditRecord {
   status: string;
   verdict?: string | null;
   verdictReason?: string | null;
+  /** Only on a `manipulation` verdict: instructions | unsupported_data | not_yet_happened | hidden_text. */
+  manipulationCategory?: string | null;
   code?: string | null;
   zeroPayReason?: string | null;
   refunded?: boolean;
@@ -341,6 +350,15 @@ export interface MinerConfig {
   maxMarketAgeHours?: number;
   waitForJudgement: boolean;
   verifyUrlsLive: boolean;
+  /**
+   * Minimum |impliedYes - marketYes| an auto-mined (non-curated) candidate must show before it is
+   * submitted. Status-quo telemetry the forecaster already priced earns `below_minimum`.
+   */
+  minEdge: number;
+  /** Allow the generic `primary-datasource` fallback to submit live (default false: zero-information). */
+  allowGenericFallback: boolean;
+  /** Judge-visible character window used by the source-grounding guard. */
+  judgeVisibleChars: number;
   submitDelayMs: number;
   httpTimeoutMs: number;
   filterMarketAddress?: string;

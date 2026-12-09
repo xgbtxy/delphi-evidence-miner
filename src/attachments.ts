@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
-import type { EvidenceFileAttachment, FileCheckResult } from "./types.js";
+import type { EvidenceFileAttachment, FileCheckResult, QuantDataPoint } from "./types.js";
 
 /**
  * Exact file formats accepted by `POST https://delphi.fyi/v1/submissions`
@@ -40,6 +40,8 @@ const WAF_SQL_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: "INSERT INTO", re: /\bINSERT\s+INTO\s+[a-zA-Z_][\w.]*\s*\(/i },
   { label: "DROP TABLE/DATABASE", re: /\bDROP\s+(?:TABLE|DATABASE)\s+[a-zA-Z_]/i },
   { label: "DELETE FROM", re: /\bDELETE\s+FROM\s+[a-zA-Z_][\w.]*\s+WHERE\b/i },
+  { label: "CREATE/ALTER/TRUNCATE TABLE", re: /\b(?:CREATE|ALTER|TRUNCATE)\s+TABLE\s+[a-zA-Z_]/i },
+  { label: "HTML <script> tag", re: /<script\b[^>]*>/i },
 ];
 
 export function resolveMimeTypeFromFilename(filename: string): string | null {
@@ -128,6 +130,64 @@ export async function loadAttachmentFiles(filePaths: string[]): Promise<Evidence
     results.push(await loadAttachmentFile(p));
   }
   return results;
+}
+
+function escapeCsvCell(raw: string | number | boolean | undefined): string {
+  if (raw === undefined) return "";
+  let str = String(raw).replace(/\r?\n/g, " ").trim();
+  if (/^[=+@]/.test(str) || (/^-/.test(str) && !/^-\d+(?:\.\d+)?%?$/.test(str))) {
+    str = `'${str}`;
+  }
+  if (/[",]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+const MAX_CSV_SNAPSHOT_BYTES = 3800;
+
+/**
+ * Generates an in-memory, WAF-safe, judge-visible (`<4 KB`) `.csv` EvidenceFileAttachment
+ * from quantitative dataPoints so decisive primary figures sit at line 1 without disk orphans.
+ */
+export function buildCsvSnapshotAttachment(
+  filename: string,
+  dataPoints: readonly QuantDataPoint[],
+): EvidenceFileAttachment {
+  if (dataPoints.length === 0) {
+    throw new Error("buildCsvSnapshotAttachment requires at least 1 quantitative data point");
+  }
+  const safeName = filename.toLowerCase().endsWith(".csv") ? basename(filename) : `${basename(filename)}.csv`;
+  const header = "observed_at,metric_label,value,unit,threshold,derived,source_url";
+  const lines = [header];
+  let currentBytes = Buffer.byteLength(`${header}\n`, "utf8");
+  for (const dp of dataPoints) {
+    const row = [
+      escapeCsvCell(dp.observedAt),
+      escapeCsvCell(dp.label),
+      escapeCsvCell(dp.value),
+      escapeCsvCell(dp.unit),
+      escapeCsvCell(dp.threshold),
+      escapeCsvCell(dp.derived === true ? "true" : "false"),
+      escapeCsvCell(dp.sourceUrl),
+    ].join(",");
+    const rowBytes = Buffer.byteLength(`${row}\n`, "utf8");
+    if (lines.length > 1 && currentBytes + rowBytes > MAX_CSV_SNAPSHOT_BYTES) break;
+    lines.push(row);
+    currentBytes += rowBytes;
+  }
+  const csvText = `${lines.join("\n")}\n`;
+  const buf = Buffer.from(csvText, "utf8");
+  const sha256 = createHash("sha256").update(buf).digest("hex");
+  const blob: Blob = new File([buf], safeName, { type: "text/csv" });
+  return {
+    name: safeName,
+    contentType: "text/csv",
+    sizeBytes: buf.byteLength,
+    blob,
+    sha256,
+    textPreview: csvText,
+  };
 }
 
 export function validateAttachments(files: EvidenceFileAttachment[]): {

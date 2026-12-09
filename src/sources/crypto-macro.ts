@@ -28,21 +28,60 @@ const CRYPTO_ASSETS: { pattern: RegExp; binanceSymbol: string; coingeckoId: stri
   { pattern: /\b(bitcoin|btc)\b/i, binanceSymbol: "BTCUSDT", coingeckoId: "bitcoin", ticker: "BTC" },
   { pattern: /\b(ethereum|eth)\b/i, binanceSymbol: "ETHUSDT", coingeckoId: "ethereum", ticker: "ETH" },
   { pattern: /\b(solana|sol)\b/i, binanceSymbol: "SOLUSDT", coingeckoId: "solana", ticker: "SOL" },
+  { pattern: /\b(ripple|xrp)\b/i, binanceSymbol: "XRPUSDT", coingeckoId: "ripple", ticker: "XRP" },
+  { pattern: /\b(bnb|binance coin)\b/i, binanceSymbol: "BNBUSDT", coingeckoId: "binancecoin", ticker: "BNB" },
+  { pattern: /\b(dogecoin|doge)\b/i, binanceSymbol: "DOGEUSDT", coingeckoId: "dogecoin", ticker: "DOGE" },
+  { pattern: /\b(cardano|ada)\b/i, binanceSymbol: "ADAUSDT", coingeckoId: "cardano", ticker: "ADA" },
+  { pattern: /\b(avalanche|avax)\b/i, binanceSymbol: "AVAXUSDT", coingeckoId: "avalanche-2", ticker: "AVAX" },
+  { pattern: /\b(chainlink|link)\b/i, binanceSymbol: "LINKUSDT", coingeckoId: "chainlink", ticker: "LINK" },
+  { pattern: /\b(sui)\b/i, binanceSymbol: "SUIUSDT", coingeckoId: "sui", ticker: "SUI" },
+  { pattern: /\b(polkadot|dot)\b/i, binanceSymbol: "DOTUSDT", coingeckoId: "polkadot", ticker: "DOT" },
+  { pattern: /\b(litecoin|ltc)\b/i, binanceSymbol: "LTCUSDT", coingeckoId: "litecoin", ticker: "LTC" },
 ];
 
-const USD_PRICE_RE = /\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s*([kKmM]))?/;
+const USD_PRICE_RE = /\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s*(billion|million|thousand|[kKmMbB])\b)?/i;
 
 export function parseUsdThreshold(question: string): number | undefined {
   const m = question.match(USD_PRICE_RE);
   if (!m?.[1]) return undefined;
   let val = Number(m[1].replace(/,/g, ""));
   if (!Number.isFinite(val)) return undefined;
-  if (m[2]?.toLowerCase() === "k") val *= 1_000;
-  if (m[2]?.toLowerCase() === "m") val *= 1_000_000;
+  const suffix = m[2]?.toLowerCase();
+  if (suffix === "k" || suffix === "thousand") val *= 1_000;
+  else if (suffix === "m" || suffix === "million") val *= 1_000_000;
+  else if (suffix === "b" || suffix === "billion") val *= 1_000_000_000;
   return val;
 }
 
+interface DefiLlamaTarget {
+  kind: "protocol" | "chain";
+  slugOrChain: string;
+}
+
+export function extractDefiLlamaTarget(market: CompetitionMarket): DefiLlamaTarget | null {
+  const combined = `${market.question} ${market.dataSources.join(" ")}`;
+  if (!/defillama\.com|llama\.fi|\bdefillama\b/i.test(combined)) return null;
+
+  for (const s of [...market.dataSources, market.question]) {
+    const proto = s.match(/(?:defillama\.com\/protocol|api\.llama\.fi\/(?:tvl|protocol))\/([a-z0-9_-]+)/i)?.[1];
+    if (proto) return { kind: "protocol", slugOrChain: proto.toLowerCase() };
+    const chain = s.match(/defillama\.com\/chain\/([A-Za-z0-9_%-]+)/i)?.[1];
+    if (chain) return { kind: "chain", slugOrChain: decodeURIComponent(chain) };
+  }
+
+  const knownChains = ["Ethereum", "Solana", "Base", "Arbitrum", "Bitcoin", "Tron", "BSC", "Avalanche", "Sui", "Polygon", "Hyperliquid"];
+  for (const c of knownChains) {
+    if (new RegExp(`\\b${c}\\b`, "i").test(market.question) && /\btvl\b/i.test(market.question)) {
+      return { kind: "chain", slugOrChain: c };
+    }
+  }
+  return null;
+}
+
 export function matchesCryptoMarket(market: CompetitionMarket): boolean {
+  if (extractDefiLlamaTarget(market) !== null && parseUsdThreshold(market.question) !== undefined) {
+    return true;
+  }
   const q = market.question;
   return (
     (market.category.toLowerCase().includes("crypto") || /\b(price|close|trade|reach|above|below)\b/i.test(q)) &&
@@ -84,12 +123,126 @@ export async function fetchPolymarketCalibration(
   }
 }
 
+async function mineDefiLlamaTvl(
+  market: CompetitionMarket,
+  target: DefiLlamaTarget,
+  thresholdUsd: number,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const isBelow = /\b(below|under|or lower|≤|<=)\b/i.test(market.question);
+  const nowIso = new Date(ctx.nowMs).toISOString();
+  const factDate = nowIso.slice(0, 10);
+
+  let tvlUsd: number | undefined;
+  let apiUrl: string;
+  let pageUrl: string;
+  let entityLabel: string;
+
+  if (target.kind === "protocol") {
+    apiUrl = `https://api.llama.fi/tvl/${encodeURIComponent(target.slugOrChain)}`;
+    pageUrl = `https://defillama.com/protocol/${encodeURIComponent(target.slugOrChain)}`;
+    entityLabel = `DefiLlama protocol "${target.slugOrChain}"`;
+    const res = await ctx.fetchFn(apiUrl, {
+      headers: { Accept: "application/json, text/plain;q=0.9", "User-Agent": "delphi-evidence-miner/0.1.0" },
+      signal: AbortSignal.timeout(ctx.timeoutMs),
+    });
+    if (!res.ok) return null;
+    const raw = Number((await res.text()).trim());
+    if (Number.isFinite(raw) && raw >= 0) tvlUsd = raw;
+  } else {
+    apiUrl = "https://api.llama.fi/v2/chains";
+    pageUrl = `https://defillama.com/chain/${encodeURIComponent(target.slugOrChain)}`;
+    entityLabel = `DefiLlama chain "${target.slugOrChain}"`;
+    const res = await ctx.fetchFn(apiUrl, {
+      headers: { Accept: "application/json", "User-Agent": "delphi-evidence-miner/0.1.0" },
+      signal: AbortSignal.timeout(ctx.timeoutMs),
+    });
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{ name?: string; gecko_id?: string; tokenSymbol?: string; tvl?: number }>;
+    const needle = target.slugOrChain.toLowerCase();
+    const hit = Array.isArray(rows)
+      ? rows.find(
+          (r) =>
+            r.name?.toLowerCase() === needle ||
+            r.gecko_id?.toLowerCase() === needle ||
+            r.tokenSymbol?.toLowerCase() === needle,
+        )
+      : undefined;
+    if (hit && typeof hit.tvl === "number" && Number.isFinite(hit.tvl)) {
+      tvlUsd = hit.tvl;
+      entityLabel = `DefiLlama chain "${hit.name ?? target.slugOrChain}"`;
+    }
+  }
+
+  if (tvlUsd === undefined || !Number.isFinite(tvlUsd)) return null;
+
+  const pctDiff = ((tvlUsd - thresholdUsd) / thresholdUsd) * 100;
+  const meetsYes = isBelow ? tvlUsd < thresholdUsd : tvlUsd >= thresholdUsd;
+  const direction: EvidenceDirection = meetsYes ? "YES" : "NO";
+  const impliedYesProbability = Number(
+    Math.min(0.94, Math.max(0.06, 1 / (1 + Math.exp((isBelow ? pctDiff : -pctDiff) * 0.2)))).toFixed(3),
+  );
+  const confidence = Number(Math.min(0.9, 0.68 + Math.min(0.22, Math.abs(pctDiff) * 0.02)).toFixed(3));
+
+  const roundedTvl = Math.round(tvlUsd);
+  const summary = `${entityLabel} live TVL is $${roundedTvl.toLocaleString("en-US")} (${pctDiff >= 0 ? "+" : ""}${pctDiff.toFixed(2)}% vs $${Math.round(thresholdUsd).toLocaleString("en-US")}) at ${nowIso}.`;
+  const note =
+    `As of ${factDate} (${nowIso}): Official DefiLlama API (${apiUrl}) reports live Total Value Locked (TVL) for ${entityLabel} ` +
+    `at $${roundedTvl.toLocaleString("en-US")} USD (${pctDiff >= 0 ? "+" : ""}${pctDiff.toFixed(2)}% relative to the $${Math.round(thresholdUsd).toLocaleString("en-US")} USD market threshold).`;
+
+  const links = [apiUrl, pageUrl];
+  return {
+    marketAddress: market.address,
+    marketQuestion: market.question,
+    adapter: "defillama-tvl",
+    direction,
+    observedAt: nowIso,
+    factDate,
+    summary,
+    note,
+    links,
+    dataPoints: [
+      {
+        label: `${entityLabel} live TVL (USD)`,
+        value: Number(tvlUsd.toFixed(2)),
+        unit: "USD",
+        threshold: thresholdUsd,
+        observedAt: nowIso,
+        sourceUrl: apiUrl,
+      },
+      {
+        derived: true,
+        label: "TVL percentage distance from threshold",
+        value: `${pctDiff >= 0 ? "+" : ""}${pctDiff.toFixed(2)}%`,
+        unit: "%",
+        observedAt: nowIso,
+        sourceUrl: apiUrl,
+      },
+    ],
+    sourceAuthority: "primary_api",
+    confidence,
+    impliedYesProbability,
+    factFingerprint: computeFactFingerprint({
+      marketAddress: market.address,
+      direction,
+      factDate,
+      summary,
+      links,
+    }),
+  };
+}
+
 export async function mineCryptoEvidence(
   market: CompetitionMarket,
   ctx: SourceAdapterContext,
 ): Promise<EvidenceCandidate | null> {
-  const asset = CRYPTO_ASSETS.find((a) => a.pattern.test(market.question));
   const thresholdUsd = parseUsdThreshold(market.question);
+  const llamaTarget = extractDefiLlamaTarget(market);
+  if (llamaTarget && thresholdUsd !== undefined) {
+    return mineDefiLlamaTvl(market, llamaTarget, thresholdUsd, ctx);
+  }
+
+  const asset = CRYPTO_ASSETS.find((a) => a.pattern.test(market.question));
   if (!asset || thresholdUsd === undefined) return null;
 
   const isBelow = /\b(below|under|or lower|≤|<=)\b/i.test(market.question);
@@ -160,6 +313,7 @@ export async function mineCryptoEvidence(
       sourceUrl,
     },
     {
+      derived: true,
       label: `${asset.ticker} distance to threshold`,
       value: `${pctDiff >= 0 ? "+" : ""}${pctDiff.toFixed(2)}%`,
       unit: "%",

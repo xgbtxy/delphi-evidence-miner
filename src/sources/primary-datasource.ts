@@ -1,5 +1,6 @@
+import { extractScheduledUtcTimestamps } from "../radar.js";
 import { computeFactFingerprint } from "../state.js";
-import type { CompetitionMarket, EvidenceCandidate, QuantDataPoint } from "../types.js";
+import type { CompetitionMarket, EvidenceCandidate, EvidenceDirection, QuantDataPoint } from "../types.js";
 import { validateSourceUrl } from "../verifier.js";
 import type { SourceAdapterContext } from "./noaa-hydrology.js";
 
@@ -52,20 +53,48 @@ export function extractHtmlTitleAndDatedSnippet(html: string): {
   return { title };
 }
 
-/**
- * Authoritative generic fallback adapter: reads ONLY the market's own official `dataSources` URLs
- * from `markets.json`, verifies HTTP 200 content, and synthesizes strictly grounded observations.
- * Never invents URLs or quotes.
- */
-export async function minePrimaryDataSourceEvidence(
+function resolveWikiSiteinfoUrl(market: CompetitionMarket): string | null {
+  const validSources = market.dataSources.filter((u) => validateSourceUrl(u).valid);
+  const direct = validSources.find((u) => u.includes("w/api.php") && u.includes("siteinfo"));
+  if (direct) return direct;
+
+  const combined = `${market.question} ${validSources.join(" ")}`.toLowerCase();
+  if (
+    (combined.includes("en.wikipedia.org") || combined.includes("english wikipedia")) &&
+    /\b(siteinfo|articles|special:statistics)\b/i.test(combined)
+  ) {
+    return "https://en.wikipedia.org/w/api.php?action=query&meta=siteinfo&siprop=statistics&format=json";
+  }
+  return null;
+}
+
+function extractArxivPaperOrCategory(
+  market: CompetitionMarket,
+): { kind: "paper"; id: string } | { kind: "category"; cat: string; threshold?: number } | null {
+  const combined = `${market.question} ${market.dataSources.join(" ")}`;
+  if (!/arxiv\.org|\barxiv\b/i.test(combined)) return null;
+
+  const paperId = combined.match(/arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5}(?:v\d+)?)/i)?.[1];
+  if (paperId) return { kind: "paper", id: paperId };
+
+  const catMatch = combined.match(/\b(cs\.[A-Z]{2}|stat\.ML|math\.[A-Z]{2}|astro-ph(?:\.[A-Z]{2})?|quant-ph|hep-th)\b/);
+  if (catMatch?.[1]) {
+    const thrMatch = market.question.match(/(?:at least|above|exceed|≥|>=)\s*([0-9][0-9,]*)/i);
+    const threshold = thrMatch?.[1] ? Number(thrMatch[1].replace(/,/g, "")) : undefined;
+    return { kind: "category", cat: catMatch[1], threshold: Number.isFinite(threshold) ? threshold : undefined };
+  }
+  return null;
+}
+
+export function matchesWikipediaOrArxiv(market: CompetitionMarket): boolean {
+  return resolveWikiSiteinfoUrl(market) !== null || extractArxivPaperOrCategory(market) !== null;
+}
+
+export async function mineWikipediaOrArxivEvidence(
   market: CompetitionMarket,
   ctx: SourceAdapterContext,
 ): Promise<EvidenceCandidate | null> {
-  const validSources = market.dataSources.filter((u) => validateSourceUrl(u).valid);
-  if (validSources.length === 0) return null;
-
-  // Special-case MediaWiki Siteinfo JSON API when present in dataSources
-  const wikiApi = validSources.find((u) => u.includes("w/api.php") && u.includes("siteinfo"));
+  const wikiApi = resolveWikiSiteinfoUrl(market);
   if (wikiApi) {
     try {
       const res = await ctx.fetchFn(wikiApi, {
@@ -79,23 +108,57 @@ export async function minePrimaryDataSourceEvidence(
         const json = (await res.json()) as WikiSiteinfoResponse;
         const articles = json.query?.statistics?.articles;
         if (typeof articles === "number" && Number.isFinite(articles)) {
-          const thresholdMatch = market.question.match(/([0-9],[0-9]{3},[0-9]{3})/);
+          const thresholdMatch = market.question.match(/([0-9]{1,3}(?:,[0-9]{3}){2,})/);
           const threshold = thresholdMatch?.[1]
             ? Number(thresholdMatch[1].replace(/,/g, ""))
             : undefined;
+          const isBelow = /\b(below|under|less than|≤|<=)\b/i.test(market.question);
           const nowIso = new Date(ctx.nowMs).toISOString();
           const factDate = nowIso.slice(0, 10);
           const remaining = threshold !== undefined ? threshold - articles : undefined;
-          const direction =
-            remaining !== undefined ? (remaining <= 0 ? "YES" : remaining > 5000 ? "NO" : "NEUTRAL") : "NEUTRAL";
+
+          // Project article count to target timestamp (~22 net new English Wikipedia articles/hour).
+          const scheduledTs = extractScheduledUtcTimestamps(market.question).find((t) => t > ctx.nowMs);
+          const cutoffMs = Date.parse(market.evidenceCutoffAt);
+          const targetMs = scheduledTs ?? (Number.isFinite(cutoffMs) ? cutoffMs : ctx.nowMs);
+          const hoursRemaining = Math.max(0, (targetMs - ctx.nowMs) / 3_600_000);
+          const projectedArticles = Math.round(articles + hoursRemaining * 22);
+
+          let direction: EvidenceDirection = "NEUTRAL";
+          let impliedYesProbability: number | undefined;
+          let confidence = 0.76;
+
+          if (threshold !== undefined && remaining !== undefined) {
+            if (!isBelow && remaining <= 0) {
+              direction = "YES";
+              impliedYesProbability = 0.98;
+              confidence = 0.98;
+            } else {
+              const projectedMargin = projectedArticles - threshold;
+              const meetsYes = isBelow ? projectedMargin < 0 : projectedMargin >= 0;
+              direction = meetsYes ? "YES" : "NO";
+              const logit = (isBelow ? -projectedMargin : projectedMargin) / 250;
+              impliedYesProbability = Number(
+                Math.min(0.92, Math.max(0.06, 1 / (1 + Math.exp(-logit)))).toFixed(3),
+              );
+              confidence = Number(
+                Math.min(0.9, 0.72 + Math.min(0.18, Math.abs(projectedMargin) / 2500)).toFixed(3),
+              );
+            }
+          }
+
           const summary = `English Wikipedia siteinfo API reports ${articles.toLocaleString("en-US")} articles at ${nowIso}${
-            remaining !== undefined ? ` (${remaining <= 0 ? "already above" : `${remaining.toLocaleString("en-US")} short of`} ${threshold?.toLocaleString("en-US")})` : ""
+            remaining !== undefined
+              ? ` (${remaining <= 0 ? `exceeds ${threshold?.toLocaleString("en-US")} by ${Math.abs(remaining).toLocaleString("en-US")}` : `${remaining.toLocaleString("en-US")} short of ${threshold?.toLocaleString("en-US")}`})`
+              : ""
           }.`;
           const note =
             `As of ${factDate} (${nowIso}): Official MediaWiki Siteinfo statistics API reports ` +
             `articles=${articles.toLocaleString("en-US")} (total pages=${json.query?.statistics?.pages?.toLocaleString("en-US") ?? "n/a"}).` +
             (remaining !== undefined && threshold !== undefined
-              ? ` Relative to the ${threshold.toLocaleString("en-US")} article threshold, the deficit is ${remaining.toLocaleString("en-US")} articles.`
+              ? remaining <= 0
+                ? ` Reported live article count exceeds the stated ${threshold.toLocaleString("en-US")} figure by ${Math.abs(remaining).toLocaleString("en-US")} articles.`
+                : ` Relative to the ${threshold.toLocaleString("en-US")} article figure, the current gap is ${remaining.toLocaleString("en-US")} articles (~${hoursRemaining.toFixed(1)}h remaining to target timestamp).`
               : "");
           const links = [wikiApi];
           return {
@@ -119,7 +182,8 @@ export async function minePrimaryDataSourceEvidence(
               },
             ],
             sourceAuthority: "primary_official",
-            confidence: remaining !== undefined && remaining <= 0 ? 0.98 : 0.76,
+            confidence,
+            impliedYesProbability,
             factFingerprint: computeFactFingerprint({
               marketAddress: market.address,
               direction,
@@ -131,8 +195,142 @@ export async function minePrimaryDataSourceEvidence(
         }
       }
     } catch {
-      // Fall through to generic primary source probe
+      // Fall through
     }
+  }
+
+  const arxiv = extractArxivPaperOrCategory(market);
+  if (arxiv) {
+    const apiUrl =
+      arxiv.kind === "paper"
+        ? `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(arxiv.id)}`
+        : `https://export.arxiv.org/api/query?search_query=cat:${encodeURIComponent(arxiv.cat)}&sortBy=submittedDate&sortOrder=descending&max_results=3`;
+    const res = await ctx.fetchFn(apiUrl, {
+      headers: { Accept: "application/atom+xml, text/xml;q=0.9", "User-Agent": "delphi-evidence-miner/0.1.0" },
+      signal: AbortSignal.timeout(ctx.timeoutMs),
+    });
+    if (!res.ok) return null;
+    const xml = await res.text();
+    const totalMatch = xml.match(/<opensearch:totalResults[^>]*>\s*(\d+)\s*<\/opensearch:totalResults>/i);
+    const totalResults = totalMatch?.[1] ? Number(totalMatch[1]) : undefined;
+    const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/i)?.[1];
+    const entryTitle = entryMatch?.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.replace(/\s+/g, " ").trim();
+    const entryPublished = entryMatch?.match(/<published>\s*([^<]+?)\s*<\/published>/i)?.[1]?.trim();
+
+    if (totalResults === undefined && !entryMatch) return null;
+    const nowIso = new Date(ctx.nowMs).toISOString();
+    const factDate = nowIso.slice(0, 10);
+
+    if (arxiv.kind === "paper") {
+      const exists = Boolean(entryMatch && entryTitle && !/Error/i.test(entryTitle));
+      const direction: EvidenceDirection = exists ? "YES" : "NO";
+      const impliedYesProbability = exists ? 0.98 : 0.25;
+      const summary = exists
+        ? `arXiv API confirms paper ${arxiv.id} ("${entryTitle!.slice(0, 80)}") published at ${entryPublished ?? factDate}.`
+        : `arXiv API returns 0 published entries for id_list=${arxiv.id} as of ${nowIso}.`;
+      const note =
+        `As of ${factDate} (${nowIso}): Official arXiv Atom API (${apiUrl}) ` +
+        (exists
+          ? `lists entry ${arxiv.id} titled "${entryTitle}" with published timestamp ${entryPublished ?? "n/a"}.`
+          : `returns totalResults=${totalResults ?? 0} for identifier ${arxiv.id}.`);
+      const links = [apiUrl];
+      return {
+        marketAddress: market.address,
+        marketQuestion: market.question,
+        adapter: "arxiv-api",
+        direction,
+        observedAt: nowIso,
+        factDate,
+        summary,
+        note,
+        links,
+        dataPoints: [
+          {
+            label: `arXiv id_list=${arxiv.id} entry count`,
+            value: exists ? 1 : 0,
+            observedAt: entryPublished ?? nowIso,
+            sourceUrl: apiUrl,
+          },
+        ],
+        sourceAuthority: "primary_official",
+        confidence: exists ? 0.96 : 0.74,
+        impliedYesProbability,
+        factFingerprint: computeFactFingerprint({
+          marketAddress: market.address,
+          direction,
+          factDate,
+          summary,
+          links,
+        }),
+      };
+    }
+
+    if (totalResults !== undefined) {
+      let direction: EvidenceDirection = "NEUTRAL";
+      let impliedYesProbability: number | undefined;
+      if (arxiv.threshold !== undefined) {
+        const margin = totalResults - arxiv.threshold;
+        direction = margin >= 0 ? "YES" : "NO";
+        impliedYesProbability = margin >= 0 ? 0.96 : Number(Math.max(0.1, 1 / (1 + Math.exp(-margin / 50))).toFixed(3));
+      }
+      const summary = `arXiv API category ${arxiv.cat} reports totalResults=${totalResults} (latest published ${entryPublished ?? "n/a"}).`;
+      const note =
+        `As of ${factDate} (${nowIso}): Official arXiv Atom API for category ${arxiv.cat} reports ` +
+        `opensearch:totalResults=${totalResults}` +
+        (entryPublished ? `, most recent submission published at ${entryPublished}` : "") +
+        (arxiv.threshold !== undefined ? ` (stated figure: ${arxiv.threshold}).` : ".");
+      const links = [apiUrl];
+      return {
+        marketAddress: market.address,
+        marketQuestion: market.question,
+        adapter: "arxiv-api",
+        direction,
+        observedAt: nowIso,
+        factDate,
+        summary,
+        note,
+        links,
+        dataPoints: [
+          {
+            label: `arXiv ${arxiv.cat} totalResults`,
+            value: totalResults,
+            threshold: arxiv.threshold,
+            observedAt: nowIso,
+            sourceUrl: apiUrl,
+          },
+        ],
+        sourceAuthority: "primary_official",
+        confidence: 0.84,
+        impliedYesProbability,
+        factFingerprint: computeFactFingerprint({
+          marketAddress: market.address,
+          direction,
+          factDate,
+          summary,
+          links,
+        }),
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Authoritative generic fallback adapter: reads ONLY the market's own official `dataSources` URLs
+ * from `markets.json`, verifies HTTP 200 content, and synthesizes strictly grounded observations.
+ * Never invents URLs or quotes.
+ */
+export async function minePrimaryDataSourceEvidence(
+  market: CompetitionMarket,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const validSources = market.dataSources.filter((u) => validateSourceUrl(u).valid);
+  if (validSources.length === 0) return null;
+
+  if (matchesWikipediaOrArxiv(market)) {
+    const specialized = await mineWikipediaOrArxivEvidence(market, ctx);
+    if (specialized) return specialized;
   }
 
   // Generic live probe of the first responsive authoritative source in `market.dataSources`

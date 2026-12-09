@@ -15,14 +15,30 @@ import {
   matchesNwsClimateOrVolcano,
   mineNwsClimateOrVolcanoEvidence,
 } from "./nws-climate.js";
+import {
+  matchesOfficialStatistics,
+  mineOfficialStatisticsEvidence,
+} from "./official-statistics.js";
+import {
+  matchesParliamentVotes,
+  mineParliamentVotesEvidence,
+} from "./parliament-votes.js";
 import { matchesPegelonline, minePegelonlineEvidence } from "./pegelonline.js";
-import { minePrimaryDataSourceEvidence } from "./primary-datasource.js";
+import {
+  matchesWikipediaOrArxiv,
+  minePrimaryDataSourceEvidence,
+  mineWikipediaOrArxivEvidence,
+} from "./primary-datasource.js";
 import {
   matchesSoftwareReleases,
   mineSoftwareReleaseEvidence,
 } from "./software-releases.js";
 import { matchesSpaceWeather, mineSpaceWeatherEvidence } from "./space-weather.js";
 import { matchesUsdmDrought, mineUsdmDroughtEvidence } from "./usdm-drought.js";
+import {
+  matchesWeatherEnergyExtra,
+  mineWeatherEnergyExtraEvidence,
+} from "./weather-energy-extra.js";
 
 export interface SourceAdapter {
   name: string;
@@ -72,9 +88,29 @@ export const SOURCE_ADAPTERS: readonly SourceAdapter[] = [
     mine: mineUsdmDroughtEvidence,
   },
   {
+    name: "official-statistics",
+    matches: matchesOfficialStatistics,
+    mine: mineOfficialStatisticsEvidence,
+  },
+  {
+    name: "weather-energy-extra",
+    matches: matchesWeatherEnergyExtra,
+    mine: mineWeatherEnergyExtraEvidence,
+  },
+  {
+    name: "parliament-votes",
+    matches: matchesParliamentVotes,
+    mine: mineParliamentVotesEvidence,
+  },
+  {
     name: "crypto-spot",
     matches: matchesCryptoMarket,
     mine: mineCryptoEvidence,
+  },
+  {
+    name: "primary-datasource-wiki",
+    matches: matchesWikipediaOrArxiv,
+    mine: mineWikipediaOrArxivEvidence,
   },
   {
     name: "primary-datasource",

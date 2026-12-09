@@ -279,6 +279,7 @@ export class MinerStateStore {
         status?: string;
         verdict?: string | null;
         reason?: string | null;
+        manipulationCategory?: string | null;
         refunded?: boolean;
         zeroPayReason?: string | null;
         bounty?: { amount?: string; state?: string } | null;
@@ -328,8 +329,10 @@ export class MinerStateStore {
       const nextBountyState = ml?.bounty?.state ?? rec.bountyState ?? null;
       const nextBounty = ml?.bounty?.amount ?? rec.bountyAmountBaseUnits ?? null;
       const nextSettlement = ml?.settlementUpTo ?? rec.settlementUpToBaseUnits ?? null;
+      const nextManipCat = ml?.manipulationCategory ?? rec.manipulationCategory ?? null;
 
       if (
+        (rec.manipulationCategory ?? null) !== nextManipCat ||
         rec.marketQuestion !== nextQuestion ||
         rec.status !== nextStatus ||
         rec.verdict !== nextVerdict ||
@@ -351,6 +354,7 @@ export class MinerStateStore {
         rec.bountyState = nextBountyState;
         rec.bountyAmountBaseUnits = nextBounty;
         rec.settlementUpToBaseUnits = nextSettlement;
+        if (nextManipCat !== null) rec.manipulationCategory = nextManipCat;
         updated += 1;
       }
     }
@@ -387,6 +391,7 @@ export class MinerStateStore {
         status: remote.status,
         verdict: ml?.verdict ?? null,
         verdictReason: ml?.reason ?? null,
+        ...(ml?.manipulationCategory ? { manipulationCategory: ml.manipulationCategory } : {}),
         code: remote.code ?? null,
         zeroPayReason: ml?.zeroPayReason ?? null,
         refunded: ml?.refunded ?? false,

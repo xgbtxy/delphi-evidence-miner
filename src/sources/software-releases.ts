@@ -105,6 +105,42 @@ export function compareSemver(a: [number, number, number], b: [number, number, n
   return a[2] - b[2];
 }
 
+export function extractNpmPackageName(market: CompetitionMarket): string | null {
+  for (const s of [...market.dataSources, market.question]) {
+    const m = s.match(/(?:npmjs\.com\/package|registry\.npmjs\.org(?:\/-\/package)?)\/(@[a-z0-9_.-]+\/[a-z0-9_.-]+|[a-z0-9_.-]+)/i);
+    if (m?.[1]) return m[1];
+  }
+  const npmQ = market.question.match(/\bnpm\s+(?:package\s+)?([a-z0-9@][a-z0-9_./-]{0,60})\b/i);
+  if (npmQ?.[1] && !/^(release|version|publish|registry)$/i.test(npmQ[1])) {
+    return npmQ[1];
+  }
+  return null;
+}
+
+export function extractPypiPackageName(market: CompetitionMarket): string | null {
+  for (const s of [...market.dataSources, market.question]) {
+    const m = s.match(/pypi\.org\/(?:project|pypi|rss\/project)\/([a-z0-9_.-]+)/i);
+    if (m?.[1]) return m[1];
+  }
+  const pypiQ = market.question.match(/\bpypi\s+(?:package\s+)?([a-z0-9][a-z0-9_.-]{0,60})\b/i);
+  if (pypiQ?.[1] && !/^(release|version|publish)$/i.test(pypiQ[1])) {
+    return pypiQ[1];
+  }
+  return null;
+}
+
+export function extractCargoCrateName(market: CompetitionMarket): string | null {
+  for (const s of [...market.dataSources, market.question]) {
+    const m = s.match(/crates\.io\/(?:api\/v1\/)?crates\/([a-z0-9_-]+)/i);
+    if (m?.[1]) return m[1];
+  }
+  const crateQ = market.question.match(/\bcrate\s+([a-z0-9][a-z0-9_-]{0,60})\b/i);
+  if (crateQ?.[1] && !/^(release|version|publish|on)$/i.test(crateQ[1])) {
+    return crateQ[1];
+  }
+  return null;
+}
+
 export function matchesSoftwareReleases(market: CompetitionMarket): boolean {
   const combined = `${market.question} ${market.dataSources.join(" ")}`.toLowerCase();
   return (
@@ -112,7 +148,10 @@ export function matchesSoftwareReleases(market: CompetitionMarket): boolean {
     combined.includes("nodejs.org/dist/index.json") ||
     combined.includes("go.dev/doc/devel/release") ||
     (combined.includes("github.com/") && combined.includes("/releases")) ||
-    isDrupalReleaseMarket(market)
+    isDrupalReleaseMarket(market) ||
+    extractNpmPackageName(market) !== null ||
+    extractPypiPackageName(market) !== null ||
+    extractCargoCrateName(market) !== null
   );
 }
 
@@ -177,6 +216,7 @@ async function mineNodeRelease(
       sourceUrl: url,
     },
     {
+      derived: true,
       label: "Days elapsed since latest v" + targetVer[0] + ".x release",
       value: daysSinceLatest,
       unit: "days",
@@ -186,6 +226,7 @@ async function mineNodeRelease(
   ];
   if (avgIntervalDays !== undefined) {
     dataPoints.push({
+      derived: true,
       label: `Recent Node.js v${targetVer[0]}.x average release cadence`,
       value: avgIntervalDays,
       unit: "days",
@@ -202,7 +243,7 @@ async function mineNodeRelease(
     `As of ${factDate} (${nowIso}): Official Node.js release index (nodejs.org/dist/index.json) shows latest v${targetVer[0]}.x release ` +
     `${latest.row.version} dated ${latest.row.date} (${daysSinceLatest} days ago). ` +
     (matching
-      ? `Target version ${matching.row.version} (>= ${targetLabel}) is ALREADY published with date ${matching.row.date}.`
+      ? `Target version ${matching.row.version} (>= ${targetLabel}) is published with date ${matching.row.date}.`
       : `Target ${targetLabel} is not yet published.` +
         (avgIntervalDays !== undefined
           ? ` Recent v${targetVer[0]}.x releases averaged ${avgIntervalDays} days between tags.`
@@ -306,9 +347,9 @@ async function mineGoRelease(
 }
 
 export function parsePrerelease(raw: string): { stage: string; num: number } | null {
-  const m = raw.match(/\d+\.\d+\.\d+-(alpha|beta|rc)\.(\d+)/i);
-  if (!m?.[1] || !m[2]) return null;
-  return { stage: m[1].toLowerCase(), num: Number(m[2]) };
+  const m = raw.match(/\d+\.\d+\.\d+-(alpha|beta|rc|dev|next|canary|preview)(?:\.?(\d+))?/i);
+  if (!m?.[1]) return null;
+  return { stage: m[1].toLowerCase(), num: m[2] ? Number(m[2]) : 0 };
 }
 
 function comparePrerelease(
@@ -334,7 +375,7 @@ async function mineGitHubRelease(
   const targetPre = parsePrerelease(market.question);
 
   const repo = repoMatch[1];
-  const apiUrl = `https://api.github.com/repos/${repo}/releases?per_page=15`;
+  const apiUrl = `https://api.github.com/repos/${repo}/releases?per_page=5`;
   const htmlUrl = `https://github.com/${repo}/releases`;
 
   const res = await ctx.fetchFn(apiUrl, {
@@ -413,7 +454,7 @@ async function mineGitHubRelease(
     `As of ${factDate} (${nowIso}): Official GitHub Releases API for ${repo} shows latest ${releaseKind} ` +
     `${latest.row.tag_name} published at ${latest.row.published_at ?? "unknown"}` +
     (daysSinceLatest !== undefined ? ` (${daysSinceLatest} days ago).` : ".") +
-    ` Target ${targetLabel} is ${matching ? `ALREADY PUBLISHED (${matching.row.tag_name})` : "not yet present in releases"}.` +
+    ` Target ${targetLabel} is ${matching ? `published (${matching.row.tag_name})` : "not yet present in releases"}.` +
     (avgIntervalDays !== undefined
       ? ` Recent v${targetVer[0]}.${targetVer[1]}.x releases averaged ${avgIntervalDays} days between tags.`
       : "");
@@ -433,6 +474,7 @@ async function mineGitHubRelease(
   ];
   if (daysSinceLatest !== undefined) {
     dataPoints.push({
+      derived: true,
       label: `Days elapsed since ${latest.row.tag_name}`,
       value: daysSinceLatest,
       unit: "days",
@@ -442,6 +484,7 @@ async function mineGitHubRelease(
   }
   if (avgIntervalDays !== undefined) {
     dataPoints.push({
+      derived: true,
       label: `Recent ${repo} v${targetVer[0]}.${targetVer[1]}.x release cadence`,
       value: avgIntervalDays,
       unit: "days",
@@ -619,6 +662,7 @@ async function mineDrupalRelease(
     });
   }
   dataPoints.push({
+    derived: true,
     label: "Total parsed Drupal Core releases in update XML",
     value: releases.length,
     unit: "releases",
@@ -650,6 +694,302 @@ async function mineDrupalRelease(
   };
 }
 
+export interface PypiRssItem {
+  version: string;
+  semver: [number, number, number];
+  prerelease: { stage: string; num: number } | null;
+  pubDateIso: string | null;
+  link?: string;
+}
+
+export function parsePypiRssItems(xml: string): PypiRssItem[] {
+  const items: PypiRssItem[] = [];
+  for (const m of xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)) {
+    const block = m[1] ?? "";
+    const title = block.match(/<title>\s*([^<]+?)\s*<\/title>/i)?.[1]?.trim();
+    if (!title) continue;
+    const semver = parseSemver(title);
+    if (!semver) continue;
+    const prerelease = parsePrerelease(title) ?? parseDrupalPrereleaseTag(title.match(/^\d+\.\d+\.\d+[-.]?(a|b|rc)(\d+)$/i)
+      ? `${title.replace(/^\d+\.\d+\.\d+[-.]?(a|b|rc)(\d+)$/i, (_, s, n) => `${s === "a" ? "alpha" : s === "b" ? "beta" : "rc"}.${n}`)}`
+      : null);
+    const link = block.match(/<link>\s*([^<]+?)\s*<\/link>/i)?.[1]?.trim();
+    const rawDate = block.match(/<pubDate>\s*([^<]+?)\s*<\/pubDate>/i)?.[1]?.trim();
+    const parsedMs = rawDate ? Date.parse(rawDate) : NaN;
+    items.push({
+      version: title,
+      semver,
+      prerelease,
+      pubDateIso: Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString() : null,
+      link,
+    });
+  }
+  return items;
+}
+
+async function mineNpmRelease(
+  market: CompetitionMarket,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const pkg = extractNpmPackageName(market);
+  const targetVer = parseSemver(market.question);
+  if (!pkg || !targetVer) return null;
+  const targetPre = parsePrerelease(market.question);
+
+  const apiUrl = `https://registry.npmjs.org/-/package/${encodeURIComponent(pkg)}/dist-tags`;
+  const pageUrl = `https://www.npmjs.com/package/${pkg}`;
+  const res = await ctx.fetchFn(apiUrl, {
+    headers: { Accept: "application/json", "User-Agent": "delphi-evidence-miner/0.1.0" },
+    signal: AbortSignal.timeout(ctx.timeoutMs),
+  });
+  if (!res.ok) return null;
+  const tags = (await res.json()) as Record<string, string>;
+  if (!tags || typeof tags !== "object") return null;
+
+  const entries = Object.entries(tags)
+    .map(([tag, ver]) => ({ tag, ver, semver: parseSemver(ver), pre: parsePrerelease(ver) }))
+    .filter((x): x is { tag: string; ver: string; semver: [number, number, number]; pre: { stage: string; num: number } | null } =>
+      x.semver !== null && (targetPre !== null || (x.pre === null && !/\d+\.\d+\.\d+-[A-Za-z0-9]/.test(x.ver))),
+    );
+  const matching = entries.find((x) => {
+    const cmp = compareSemver(x.semver, targetVer);
+    if (cmp > 0) return true;
+    if (cmp < 0) return false;
+    return comparePrerelease(x.pre, targetPre) >= 0;
+  });
+  const latestTag = tags.latest;
+  if (!latestTag) return null;
+
+  const nowIso = new Date(ctx.nowMs).toISOString();
+  const factDate = nowIso.slice(0, 10);
+  const targetLabel = `${targetVer.join(".")}${targetPre ? `-${targetPre.stage}.${targetPre.num}` : ""}`;
+  const direction: EvidenceDirection = matching ? "YES" : targetPre ? "NEUTRAL" : "NO";
+  const impliedYesProbability = matching ? 0.98 : targetPre ? 0.5 : 0.35;
+  const confidence = matching ? 0.98 : 0.72;
+
+  const summary = matching
+    ? `npm registry dist-tags for ${pkg} lists ${matching.tag}="${matching.ver}", meeting ${targetLabel}.`
+    : `npm registry dist-tags for ${pkg} shows latest="${latestTag}"; ${targetLabel} is not yet tagged.`;
+  const note =
+    `As of ${factDate} (${nowIso}): Official npm registry dist-tags for "${pkg}" report latest="${latestTag}"` +
+    (tags.next ? `, next="${tags.next}"` : "") +
+    (tags.rc ? `, rc="${tags.rc}"` : "") +
+    `. Target ${targetLabel} is ${matching ? `published under dist-tag "${matching.tag}" (${matching.ver})` : "not yet present in dist-tags"}.`;
+
+  const links = [apiUrl, pageUrl];
+  return {
+    marketAddress: market.address,
+    marketQuestion: market.question,
+    adapter: "software-releases",
+    direction,
+    observedAt: nowIso,
+    factDate,
+    summary,
+    note,
+    links,
+    dataPoints: [
+      {
+        label: `npm ${pkg} latest dist-tag`,
+        value: latestTag,
+        threshold: targetLabel,
+        observedAt: nowIso,
+        sourceUrl: apiUrl,
+      },
+    ],
+    sourceAuthority: "primary_official",
+    confidence,
+    impliedYesProbability,
+    factFingerprint: computeFactFingerprint({
+      marketAddress: market.address,
+      direction,
+      factDate,
+      summary,
+      links,
+    }),
+  };
+}
+
+async function minePypiRelease(
+  market: CompetitionMarket,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const pkg = extractPypiPackageName(market);
+  const targetVer = parseSemver(market.question);
+  if (!pkg || !targetVer) return null;
+  const targetPre = parsePrerelease(market.question);
+
+  const rssUrl = `https://pypi.org/rss/project/${encodeURIComponent(pkg)}/releases.xml`;
+  const res = await ctx.fetchFn(rssUrl, {
+    headers: { Accept: "application/rss+xml, application/xml, text/xml;q=0.9", "User-Agent": "delphi-evidence-miner/0.1.0" },
+    signal: AbortSignal.timeout(ctx.timeoutMs),
+  });
+  if (!res.ok) return null;
+  const xml = await res.text();
+  const rows = parsePypiRssItems(xml).filter((r) => targetPre !== null || r.prerelease === null);
+  if (rows.length === 0) return null;
+
+  const matching = rows.find((r) => {
+    const cmp = compareSemver(r.semver, targetVer);
+    if (cmp > 0) return true;
+    if (cmp < 0) return false;
+    return comparePrerelease(r.prerelease, targetPre) >= 0;
+  });
+  const latest = rows[0]!;
+  const nowIso = new Date(ctx.nowMs).toISOString();
+  const factDate = nowIso.slice(0, 10);
+  const targetLabel = `${targetVer.join(".")}${targetPre ? `-${targetPre.stage}.${targetPre.num}` : ""}`;
+  const direction: EvidenceDirection = matching ? "YES" : targetPre ? "NEUTRAL" : "NO";
+  const impliedYesProbability = matching ? 0.98 : targetPre ? 0.5 : 0.35;
+  const confidence = matching ? 0.98 : 0.72;
+
+  const summary = matching
+    ? `PyPI releases feed for ${pkg} lists ${matching.version} (${matching.pubDateIso ?? factDate}), meeting ${targetLabel}.`
+    : `PyPI releases feed for ${pkg} latest release is ${latest.version} (${latest.pubDateIso ?? "date n/a"}); ${targetLabel} is not yet listed.`;
+  const note =
+    `As of ${factDate} (${nowIso}): Official PyPI release RSS feed for "${pkg}" shows latest release ` +
+    `${latest.version} (published ${latest.pubDateIso ?? "unknown"}). Target ${targetLabel} is ` +
+    `${matching ? `published (${matching.version} at ${matching.pubDateIso ?? "unknown"})` : "not yet listed"}.`;
+
+  const links = matching?.link ? [rssUrl, matching.link] : [rssUrl];
+  return {
+    marketAddress: market.address,
+    marketQuestion: market.question,
+    adapter: "software-releases",
+    direction,
+    observedAt: nowIso,
+    factDate,
+    summary,
+    note,
+    links,
+    dataPoints: [
+      {
+        label: `PyPI ${pkg} latest release`,
+        value: latest.version,
+        threshold: targetLabel,
+        observedAt: latest.pubDateIso ?? nowIso,
+        sourceUrl: rssUrl,
+      },
+    ],
+    sourceAuthority: "primary_official",
+    confidence,
+    impliedYesProbability,
+    factFingerprint: computeFactFingerprint({
+      marketAddress: market.address,
+      direction,
+      factDate,
+      summary,
+      links,
+    }),
+  };
+}
+
+async function mineCratesIoRelease(
+  market: CompetitionMarket,
+  ctx: SourceAdapterContext,
+): Promise<EvidenceCandidate | null> {
+  const crateName = extractCargoCrateName(market);
+  const targetVer = parseSemver(market.question);
+  if (!crateName || !targetVer) return null;
+  const targetPre = parsePrerelease(market.question);
+
+  const apiUrl = `https://crates.io/api/v1/crates/${encodeURIComponent(crateName)}`;
+  const pageUrl = `https://crates.io/crates/${encodeURIComponent(crateName)}`;
+  const res = await ctx.fetchFn(apiUrl, {
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "delphi-evidence-miner/0.1.0 (+https://github.com/xgbtxy/delphi-evidence-miner)",
+    },
+    signal: AbortSignal.timeout(ctx.timeoutMs),
+  });
+  if (!res.ok) return null;
+  const body = (await res.json()) as {
+    crate?: {
+      max_stable_version?: string | null;
+      max_version?: string | null;
+      newest_version?: string | null;
+      updated_at?: string | null;
+    };
+  };
+  const crateInfo = body.crate;
+  if (!crateInfo) return null;
+
+  const candidateVers = [
+    crateInfo.max_stable_version,
+    crateInfo.newest_version,
+    crateInfo.max_version,
+  ].filter((v): v is string => typeof v === "string" && v.length > 0);
+  if (candidateVers.length === 0) return null;
+
+  const parsed = candidateVers
+    .map((ver) => ({ ver, semver: parseSemver(ver), pre: parsePrerelease(ver) }))
+    .filter(
+      (x): x is { ver: string; semver: [number, number, number]; pre: { stage: string; num: number } | null } =>
+        x.semver !== null && (targetPre !== null || (x.pre === null && !/\d+\.\d+\.\d+-[A-Za-z0-9]/.test(x.ver))),
+    );
+  if (parsed.length === 0) return null;
+
+  const matching = parsed.find((x) => {
+    const cmp = compareSemver(x.semver, targetVer);
+    if (cmp > 0) return true;
+    if (cmp < 0) return false;
+    return comparePrerelease(x.pre, targetPre) >= 0;
+  });
+
+  const latestVer = matching?.ver ?? crateInfo.max_stable_version ?? parsed[0]!.ver;
+  const nowIso = new Date(ctx.nowMs).toISOString();
+  const observedAt =
+    crateInfo.updated_at && Number.isFinite(Date.parse(crateInfo.updated_at))
+      ? new Date(Date.parse(crateInfo.updated_at)).toISOString()
+      : nowIso;
+  const factDate = nowIso.slice(0, 10);
+  const targetLabel = `${targetVer.join(".")}${targetPre ? `-${targetPre.stage}.${targetPre.num}` : ""}`;
+
+  const direction: EvidenceDirection = matching ? "YES" : targetPre ? "NEUTRAL" : "NO";
+  const impliedYesProbability = matching ? 0.98 : targetPre ? 0.5 : 0.32;
+  const confidence = matching ? 0.98 : 0.74;
+
+  const summary = matching
+    ? `crates.io API for "${crateName}" lists published version ${matching.ver} (updated ${observedAt}), meeting target ${targetLabel}.`
+    : `crates.io API for "${crateName}" reports max_stable_version="${crateInfo.max_stable_version ?? latestVer}"; target ${targetLabel} is not yet published.`;
+  const note =
+    `As of ${factDate} (${nowIso}): Official Rust crates.io Registry API for crate "${crateName}" reports ` +
+    `max_stable_version="${crateInfo.max_stable_version ?? "none"}", max_version="${crateInfo.max_version ?? latestVer}" ` +
+    `(updated_at=${crateInfo.updated_at ?? observedAt}). Target ${targetLabel} is ` +
+    `${matching ? `published (${matching.ver})` : "not yet published"}.`;
+
+  const links = [apiUrl, pageUrl];
+  return {
+    marketAddress: market.address,
+    marketQuestion: market.question,
+    adapter: "software-releases",
+    direction,
+    observedAt,
+    factDate,
+    summary,
+    note,
+    links,
+    dataPoints: [
+      {
+        label: `crates.io ${crateName} max_stable_version`,
+        value: latestVer,
+        threshold: targetLabel,
+        observedAt,
+        sourceUrl: apiUrl,
+      },
+    ],
+    sourceAuthority: "primary_official",
+    confidence,
+    impliedYesProbability,
+    factFingerprint: computeFactFingerprint({
+      marketAddress: market.address,
+      direction,
+      factDate,
+      summary,
+      links,
+    }),
+  };
+}
+
 export async function mineSoftwareReleaseEvidence(
   market: CompetitionMarket,
   ctx: SourceAdapterContext,
@@ -663,6 +1003,15 @@ export async function mineSoftwareReleaseEvidence(
   }
   if (isDrupalReleaseMarket(market)) {
     return mineDrupalRelease(market, ctx);
+  }
+  if (extractNpmPackageName(market) !== null) {
+    return mineNpmRelease(market, ctx);
+  }
+  if (extractPypiPackageName(market) !== null) {
+    return minePypiRelease(market, ctx);
+  }
+  if (extractCargoCrateName(market) !== null) {
+    return mineCratesIoRelease(market, ctx);
   }
   if (combined.includes("github.com/")) {
     return mineGitHubRelease(market, ctx);

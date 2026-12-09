@@ -24,31 +24,40 @@ describe("multi-source evidence adapters", () => {
       dataSources: ["https://water.noaa.gov/gauges/eadm7"],
     };
 
-    const mockFetch: typeof fetch = async () =>
-      jsonResponse({
-        observed: {
-          issuedTime: "2026-12-07T03:00:00Z",
-          primaryUnits: "ft",
-          secondaryUnits: "kcfs",
-          data: [
-            { validTime: "2026-12-06T03:00:00Z", primary: 4.5, secondary: 112 },
-            { validTime: "2026-12-07T03:00:00Z", primary: 5.1, secondary: 124 },
-          ],
-        },
-        forecast: {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/stageflow/forecast")) {
+        return jsonResponse({
           issuedTime: "2026-12-07T02:30:00Z",
           primaryUnits: "ft",
           data: [{ validTime: "2026-12-09T12:00:00Z", primary: 4.9 }],
+        });
+      }
+      return jsonResponse({
+        name: "Mississippi River at St. Louis",
+        status: {
+          observed: {
+            primary: 5.1,
+            primaryUnit: "ft",
+            secondary: 124,
+            secondaryUnit: "kcfs",
+            validTime: "2026-12-07T03:00:00Z",
+          },
         },
       });
+    };
 
     const cand = await mineEvidenceForMarket(market, { fetchFn: mockFetch, nowMs: NOW });
     expect(cand).not.toBeNull();
     expect(cand?.adapter).toBe("noaa-hydrology");
     expect(cand?.direction).toBe("YES");
-    expect(cand?.dataPoints.length).toBe(3);
-    expect(cand?.note).toContain("4.90 ft");
-    expect(cand?.links).toContain("https://api.water.noaa.gov/nwps/v1/gauges/EADM7/stageflow");
+    expect(cand?.dataPoints.length).toBe(2);
+    expect(cand?.note).toContain("5.1 ft");
+    expect(cand?.note).toContain("4.9 ft");
+    expect(cand?.links).toEqual([
+      "https://api.water.noaa.gov/nwps/v1/gauges/EADM7",
+      "https://api.water.noaa.gov/nwps/v1/gauges/EADM7/stageflow/forecast",
+    ]);
   });
 
   it("mines WSV PEGELONLINE Rhine gauge telemetry + 48h trend", async () => {
@@ -251,7 +260,7 @@ describe("multi-source evidence adapters", () => {
     expect(cand).not.toBeNull();
     expect(cand?.adapter).toBe("software-releases");
     expect(cand?.direction).toBe("YES");
-    expect(cand?.note).toContain("ALREADY PUBLISHED");
+    expect(cand?.note).toContain("published (bun-v1.4.6)");
   });
 
   it("mines crypto spot market with internal Polymarket calibration kept out of submitted links", async () => {

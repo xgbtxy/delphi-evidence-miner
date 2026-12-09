@@ -30,20 +30,53 @@ interface UsgsVolcanoRow {
 
 const TEMP_F_RE = /(\d+(?:\.\d+)?)\s*°?\s*F\b/i;
 
+interface NwsCliStation {
+  cliCode: string;
+  label: string;
+  gridpoint: string; // e.g. "OKX/33,37"
+  matchRe: RegExp;
+}
+
+const US_NWS_CLI_STATIONS: readonly NwsCliStation[] = [
+  { cliCode: "NYC", label: "Central Park NYC", gridpoint: "OKX/33,37", matchRe: /\bcentral park\b|issuedby=nyc\b/i },
+  { cliCode: "ORD", label: "Chicago O'Hare", gridpoint: "LOT/65,76", matchRe: /\bchicago\b|\bkord\b|issuedby=ord\b/i },
+  { cliCode: "MIA", label: "Miami International", gridpoint: "MFL/109,50", matchRe: /\bmiami\b|\bkmia\b|issuedby=mia\b/i },
+  { cliCode: "AUS", label: "Austin Bergstrom", gridpoint: "EWX/156,91", matchRe: /\baustin\b|\bkaus\b|issuedby=aus\b/i },
+  { cliCode: "DEN", label: "Denver International", gridpoint: "BOU/62,60", matchRe: /\bdenver\b|\bkden\b|issuedby=den\b/i },
+  { cliCode: "LAX", label: "Los Angeles", gridpoint: "LOX/154,44", matchRe: /\blos angeles\b|\bklax\b|issuedby=lax\b/i },
+  { cliCode: "BOS", label: "Boston Logan", gridpoint: "BOX/71,90", matchRe: /\bboston\b|\bkbos\b|issuedby=bos\b/i },
+  { cliCode: "ATL", label: "Atlanta Hartsfield", gridpoint: "FFC/50,86", matchRe: /\batlanta\b|\bkatl\b|issuedby=atl\b/i },
+  { cliCode: "DFW", label: "Dallas/Fort Worth", gridpoint: "FWD/80,108", matchRe: /\bdallas\b|\bkdfw\b|issuedby=dfw\b/i },
+  { cliCode: "PHX", label: "Phoenix Sky Harbor", gridpoint: "PSR/159,57", matchRe: /\bphoenix\b|\bkphx\b|issuedby=phx\b/i },
+  { cliCode: "SEA", label: "Seattle-Tacoma", gridpoint: "SEW/124,67", matchRe: /\bseattle\b|\bksea\b|issuedby=sea\b/i },
+  { cliCode: "DCA", label: "Washington Reagan National", gridpoint: "LWX/97,71", matchRe: /\bwashington\b|\bkdca\b|issuedby=dca\b/i },
+  { cliCode: "PHL", label: "Philadelphia", gridpoint: "PHI/49,75", matchRe: /\bphiladelphia\b|\bkphl\b|issuedby=phl\b/i },
+  { cliCode: "IAH", label: "Houston Intercontinental", gridpoint: "HGX/65,97", matchRe: /\bhouston\b|\bkiah\b|issuedby=iah\b/i },
+];
+
+export function matchNwsCliStation(market: CompetitionMarket): NwsCliStation | null {
+  const combined = `${market.question} ${market.dataSources.join(" ")}`;
+  return US_NWS_CLI_STATIONS.find((s) => s.matchRe.test(combined)) ?? null;
+}
+
 export function matchesNwsClimateOrVolcano(market: CompetitionMarket): boolean {
   const combined = `${market.question} ${market.dataSources.join(" ")}`.toLowerCase();
+  const isNwsStation =
+    matchNwsCliStation(market) !== null &&
+    (combined.includes("weather.gov") || combined.includes("nws") || TEMP_F_RE.test(market.question));
   return (
-    (combined.includes("central park") && combined.includes("weather.gov")) ||
-    (combined.includes("kīlauea") || combined.includes("kilauea")) && combined.includes("usgs.gov")
+    isNwsStation ||
+    ((combined.includes("kīlauea") || combined.includes("kilauea")) && combined.includes("usgs.gov"))
   );
 }
 
-async function mineNycCentralParkClimate(
+async function mineNwsStationClimate(
   market: CompetitionMarket,
   ctx: SourceAdapterContext,
+  station: NwsCliStation,
 ): Promise<EvidenceCandidate | null> {
-  const forecastUrl = "https://api.weather.gov/gridpoints/OKX/33,37/forecast";
-  const cliUrl = "https://forecast.weather.gov/product.php?site=NWS&product=CLI&issuedby=NYC";
+  const forecastUrl = `https://api.weather.gov/gridpoints/${station.gridpoint}/forecast`;
+  const cliUrl = `https://forecast.weather.gov/product.php?site=NWS&product=CLI&issuedby=${station.cliCode}`;
 
   const res = await ctx.fetchFn(forecastUrl, {
     headers: {
@@ -61,6 +94,7 @@ async function mineNycCentralParkClimate(
   const thresholdMatch = market.question.match(TEMP_F_RE);
   const thresholdF = thresholdMatch?.[1] ? Number(thresholdMatch[1]) : undefined;
   const isBelow = /\b(below|under|or lower|≤|<=)\b/i.test(market.question);
+  const isMaxQuestion = /\b(high|maximum|max temp)\b/i.test(market.question) && !/\b(low|minimum|min temp)\b/i.test(market.question);
 
   // Match all NWS forecast periods touching the target calendar date
   const targetPeriods = targetDate
@@ -70,6 +104,7 @@ async function mineNycCentralParkClimate(
 
   const minPeriod = targetPeriods.reduce((best, p) => (p.temperature < best.temperature ? p : best), targetPeriods[0]!);
   const maxPeriod = targetPeriods.reduce((best, p) => (p.temperature > best.temperature ? p : best), targetPeriods[0]!);
+  const evalPeriod = isMaxQuestion ? maxPeriod : minPeriod;
 
   const observedAt = body.properties?.generatedAt ?? new Date(ctx.nowMs).toISOString();
   const factDate = observedAt.slice(0, 10);
@@ -78,7 +113,7 @@ async function mineNycCentralParkClimate(
   let impliedYesProbability: number | undefined;
   let confidence = 0.78;
   if (thresholdF !== undefined) {
-    const margin = minPeriod.temperature - thresholdF;
+    const margin = evalPeriod.temperature - thresholdF;
     const meetsYes = isBelow ? margin < 0 : margin >= 0;
     direction = meetsYes ? "YES" : "NO";
     const probYes = isBelow
@@ -88,29 +123,31 @@ async function mineNycCentralParkClimate(
     confidence = Number(Math.min(0.88, 0.7 + Math.min(0.18, Math.abs(margin) * 0.025)).toFixed(3));
   }
 
+  const metricWord = isMaxQuestion ? "maximum" : "minimum";
+  const [wfo, grid] = station.gridpoint.split("/");
   const dataPoints: QuantDataPoint[] = [
     {
-      label: `NWS OKX official forecast low for Central Park (${minPeriod.name})`,
-      value: minPeriod.temperature,
-      unit: `°${minPeriod.temperatureUnit}`,
+      label: `NWS ${wfo} official forecast ${isMaxQuestion ? "high" : "low"} for ${station.label} (${evalPeriod.name})`,
+      value: evalPeriod.temperature,
+      unit: `°${evalPeriod.temperatureUnit}`,
       threshold: thresholdF,
       observedAt,
       sourceUrl: forecastUrl,
     },
     {
-      label: `NWS OKX official forecast high (${maxPeriod.name})`,
-      value: maxPeriod.temperature,
-      unit: `°${maxPeriod.temperatureUnit}`,
+      label: `NWS ${wfo} official forecast ${isMaxQuestion ? "low" : "high"} (${(isMaxQuestion ? minPeriod : maxPeriod).name})`,
+      value: (isMaxQuestion ? minPeriod : maxPeriod).temperature,
+      unit: `°${(isMaxQuestion ? minPeriod : maxPeriod).temperatureUnit}`,
       observedAt,
       sourceUrl: forecastUrl,
     },
   ];
 
-  const summary = `Official NWS OKX forecast for Central Park NYC on ${targetDate ?? minPeriod.startTime.slice(0, 10)} projects minimum temperature ${minPeriod.temperature}°${minPeriod.temperatureUnit} (${minPeriod.name}, ${minPeriod.shortForecast ?? "NWS gridpoint"}).`;
+  const summary = `Official NWS ${wfo} forecast for ${station.label} on ${targetDate ?? evalPeriod.startTime.slice(0, 10)} projects ${metricWord} temperature ${evalPeriod.temperature}°${evalPeriod.temperatureUnit} (${evalPeriod.name}, ${evalPeriod.shortForecast ?? "NWS gridpoint"}).`;
   const note =
-    `As of ${factDate} (${observedAt}): Official NOAA National Weather Service (OKX gridpoint 33,37 — Central Park NYC) ` +
-    `forecasts a minimum temperature of ${minPeriod.temperature}°${minPeriod.temperatureUnit} during "${minPeriod.name}" ` +
-    `(${minPeriod.startTime} to ${minPeriod.endTime}, conditions: ${minPeriod.shortForecast ?? "n/a"})` +
+    `As of ${factDate} (${observedAt}): Official NOAA National Weather Service (${wfo} gridpoint ${grid} — ${station.label}) ` +
+    `forecasts a ${metricWord} temperature of ${evalPeriod.temperature}°${evalPeriod.temperatureUnit} during "${evalPeriod.name}" ` +
+    `(${evalPeriod.startTime} to ${evalPeriod.endTime}, conditions: ${evalPeriod.shortForecast ?? "n/a"})` +
     (thresholdF !== undefined ? ` compared to the ${thresholdF}°F market threshold.` : ".");
 
   const links = [forecastUrl, cliUrl];
@@ -164,9 +201,13 @@ async function mineUsgsKilaueaStatus(
   const alert = (kilauea.alert_level ?? "UNKNOWN").toUpperCase();
   const color = (kilauea.color_code ?? "UNKNOWN").toUpperCase();
 
-  // WARNING/RED indicates active fountaining/eruption; WATCH/ORANGE indicates elevated unrest/pause
-  const direction: EvidenceDirection = alert === "WARNING" || color === "RED" ? "YES" : "NEUTRAL";
-  const confidence = alert === "WARNING" ? 0.85 : 0.72;
+  // WARNING/RED indicates active fountaining/eruption; ADVISORY/NORMAL indicates low/stepped-down activity; WATCH/ORANGE indicates elevated unrest/pause
+  const isErupting = alert === "WARNING" || color === "RED";
+  const isQuiet =
+    alert === "NORMAL" || alert === "ADVISORY" || color === "GREEN" || color === "YELLOW";
+  const direction: EvidenceDirection = isErupting ? "YES" : isQuiet ? "NO" : "NEUTRAL";
+  const impliedYesProbability = isErupting ? 0.88 : isQuiet ? 0.14 : undefined;
+  const confidence = isErupting ? 0.88 : isQuiet ? 0.8 : 0.72;
 
   const summary = `USGS HVO official status for Kilauea (vnum 332010): alert_level=${alert}, color_code=${color}, last notice ${kilauea.sent_utc ?? observedAt}.`;
   const note =
@@ -200,6 +241,7 @@ async function mineUsgsKilaueaStatus(
     ],
     sourceAuthority: "primary_official",
     confidence,
+    impliedYesProbability,
     factFingerprint: computeFactFingerprint({
       marketAddress: market.address,
       direction,
@@ -214,9 +256,10 @@ export async function mineNwsClimateOrVolcanoEvidence(
   market: CompetitionMarket,
   ctx: SourceAdapterContext,
 ): Promise<EvidenceCandidate | null> {
+  const station = matchNwsCliStation(market);
   const combined = `${market.question} ${market.dataSources.join(" ")}`.toLowerCase();
-  if (combined.includes("central park") && combined.includes("weather.gov")) {
-    return mineNycCentralParkClimate(market, ctx);
+  if (station && (combined.includes("weather.gov") || combined.includes("nws") || TEMP_F_RE.test(market.question))) {
+    return mineNwsStationClimate(market, ctx, station);
   }
   if ((combined.includes("kīlauea") || combined.includes("kilauea")) && combined.includes("usgs.gov")) {
     return mineUsgsKilaueaStatus(market, ctx);

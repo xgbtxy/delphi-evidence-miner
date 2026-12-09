@@ -385,6 +385,7 @@ export async function mineUsdmDroughtEvidence(
 
   if (prev && prevPct !== undefined && weeklyDelta !== undefined) {
     dataPoints.push({
+      derived: true,
       label: `USDM ${stateInfo.stateName} ${level.label} 1-week change vs ${prev.mapDateIso.slice(0, 10)}`,
       value: formatSignedPp(weeklyDelta),
       unit: "pp/wk",
@@ -395,6 +396,7 @@ export async function mineUsdmDroughtEvidence(
 
   if (oldest && oldestPct !== undefined && multiWeekDelta !== undefined && weeksSpanned >= 2) {
     dataPoints.push({
+      derived: true,
       label: `USDM ${stateInfo.stateName} ${level.label} ${weeksSpanned}-week change since ${oldest.mapDateIso.slice(0, 10)}`,
       value: formatSignedPp(multiWeekDelta),
       unit: "pp",
@@ -406,6 +408,7 @@ export async function mineUsdmDroughtEvidence(
   if (threshold !== undefined) {
     const marginPct = Number((latestPct - threshold.thresholdPct).toFixed(2));
     dataPoints.push({
+      derived: true,
       label: `USDM ${level.label} gap vs ${threshold.thresholdPct}% threshold`,
       value: formatSignedPp(marginPct),
       unit: "pp",

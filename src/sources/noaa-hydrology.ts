@@ -13,18 +13,24 @@ interface NwpsPoint {
   secondary?: number;
 }
 
-interface NwpsStageflowResponse {
-  observed?: {
-    issuedTime?: string;
-    primaryUnits?: string;
-    secondaryUnits?: string;
-    data?: NwpsPoint[];
-  };
-  forecast?: {
-    issuedTime?: string;
-    primaryUnits?: string;
-    secondaryUnits?: string;
-    data?: NwpsPoint[];
+interface NwpsSeries {
+  issuedTime?: string;
+  primaryUnits?: string;
+  secondaryUnits?: string;
+  data?: NwpsPoint[];
+}
+
+/** `GET /nwps/v1/gauges/{id}`: `status` sits in the first ~1 KB of the document (judge-visible). */
+interface NwpsGaugeResponse {
+  name?: string;
+  status?: {
+    observed?: {
+      primary?: number;
+      primaryUnit?: string;
+      secondary?: number;
+      secondaryUnit?: string;
+      validTime?: string;
+    };
   };
 }
 
@@ -75,30 +81,47 @@ export async function mineNoaaHydrologyEvidence(
   const thresholdFt = thresholdMatch?.[1] ? Number(thresholdMatch[1]) : undefined;
   const isBelowQuestion = /\b(below|under|less than|≤|<=)\b/i.test(market.question);
 
-  const apiUrl = `https://api.water.noaa.gov/nwps/v1/gauges/${gaugeId}/stageflow`;
-  const publicGaugeUrl = `https://water.noaa.gov/gauges/${gaugeId.toLowerCase()}`;
+  // Judge-visible links only. `/stageflow` is a 130-240 KB oldest-first JSON whose latest reading
+  // sits beyond the judge's text window (root cause of the CIRI2/EADM7 `manipulation` verdicts).
+  // `/gauges/{id}` carries `status.observed` in its first ~1 KB; `/stageflow/forecast` is ~8 KB.
+  const gaugeUrl = `https://api.water.noaa.gov/nwps/v1/gauges/${gaugeId}`;
+  const forecastUrl = `https://api.water.noaa.gov/nwps/v1/gauges/${gaugeId}/stageflow/forecast`;
+  const headers = { Accept: "application/json", "User-Agent": "delphi-evidence-miner/0.1.0" };
 
-  const res = await ctx.fetchFn(apiUrl, {
-    headers: { Accept: "application/json", "User-Agent": "delphi-evidence-miner/0.1.0" },
-    signal: AbortSignal.timeout(ctx.timeoutMs),
-  });
-  if (!res.ok) return null;
+  const [gaugeRes, fcstRes] = await Promise.all([
+    ctx.fetchFn(gaugeUrl, { headers, signal: AbortSignal.timeout(ctx.timeoutMs) }),
+    ctx.fetchFn(forecastUrl, { headers, signal: AbortSignal.timeout(ctx.timeoutMs) }).catch(() => null),
+  ]);
+  if (!gaugeRes.ok) return null;
 
-  const body = (await res.json()) as NwpsStageflowResponse;
-  const obsData = (body.observed?.data ?? []).filter((d) => Number.isFinite(d.primary) && d.primary > -900);
-  const fcstData = (body.forecast?.data ?? []).filter((d) => Number.isFinite(d.primary) && d.primary > -900);
-  if (obsData.length === 0) return null;
+  const gauge = (await gaugeRes.json()) as NwpsGaugeResponse;
+  const obs = gauge.status?.observed;
+  if (
+    !obs ||
+    typeof obs.primary !== "number" ||
+    !Number.isFinite(obs.primary) ||
+    obs.primary <= -900 ||
+    !obs.validTime
+  ) {
+    return null;
+  }
+  const latestObs: NwpsPoint = {
+    validTime: obs.validTime,
+    primary: obs.primary,
+    secondary: typeof obs.secondary === "number" && obs.secondary > -900 ? obs.secondary : undefined,
+  };
+  const observedUnits = obs.primaryUnit ?? "ft";
+  const observedSecondaryUnits = obs.secondaryUnit ?? "kcfs";
 
-  const latestObs = obsData[obsData.length - 1]!;
-  // Compute 24h observed trend if available
-  const latestMs = Date.parse(latestObs.validTime);
-  const obs24hAgo = obsData.reduce<NwpsPoint | null>((best, p) => {
-    const dt = Math.abs(Date.parse(p.validTime) - (latestMs - 24 * 3_600_000));
-    if (!best) return p;
-    const bestDt = Math.abs(Date.parse(best.validTime) - (latestMs - 24 * 3_600_000));
-    return dt < bestDt ? p : best;
-  }, null);
-  const delta24h = obs24hAgo ? Number((latestObs.primary - obs24hAgo.primary).toFixed(2)) : undefined;
+  let forecast: NwpsSeries | undefined;
+  if (fcstRes && fcstRes.ok) {
+    try {
+      forecast = (await fcstRes.json()) as NwpsSeries;
+    } catch {
+      forecast = undefined;
+    }
+  }
+  const fcstData = (forecast?.data ?? []).filter((d) => Number.isFinite(d.primary) && d.primary > -900);
 
   // Match official RFC forecast closest to target timestamp (default 12:00 UTC on target date)
   const targetDate = extractTargetDateIso(market.question);
@@ -132,61 +155,51 @@ export async function mineNoaaHydrologyEvidence(
 
   const factDate = latestObs.validTime.slice(0, 10);
   const observedAt = latestObs.validTime;
+  // Quote figures exactly as the source prints them (no re-rounding => judge can match verbatim).
+  const obsText = String(latestObs.primary);
   const dataPoints: QuantDataPoint[] = [
     {
       label: `NOAA NWPS ${gaugeId} latest observed stage`,
-      value: Number(latestObs.primary.toFixed(2)),
-      unit: body.observed?.primaryUnits ?? "ft",
+      value: latestObs.primary,
+      unit: observedUnits,
       threshold: thresholdFt,
       observedAt: latestObs.validTime,
-      sourceUrl: apiUrl,
+      sourceUrl: gaugeUrl,
     },
   ];
-
-  if (delta24h !== undefined && obs24hAgo) {
-    dataPoints.push({
-      label: `${gaugeId} 24h observed stage change`,
-      value: delta24h >= 0 ? `+${delta24h}` : `${delta24h}`,
-      unit: "ft/24h",
-      observedAt: latestObs.validTime,
-      sourceUrl: apiUrl,
-    });
-  }
 
   if (targetFcst) {
     dataPoints.push({
       label: `NOAA RFC official forecast stage near ${targetDate ?? "target"} 12:00 UTC`,
-      value: Number(targetFcst.primary.toFixed(2)),
-      unit: body.forecast?.primaryUnits ?? "ft",
+      value: targetFcst.primary,
+      unit: forecast?.primaryUnits ?? "ft",
       threshold: thresholdFt,
-      observedAt: body.forecast?.issuedTime ?? targetFcst.validTime,
-      sourceUrl: apiUrl,
+      observedAt: forecast?.issuedTime ?? targetFcst.validTime,
+      sourceUrl: forecastUrl,
     });
   }
 
+  // Neutral, dated wording: no "already above the threshold" framing for a future-timestamp question.
   const forecastClause = targetFcst
-    ? ` Official NOAA River Forecast Center hydrograph (issued ${body.forecast?.issuedTime ?? "latest"}) projects ${targetFcst.primary.toFixed(2)} ft at ${targetFcst.validTime}` +
-      (thresholdFt !== undefined
-        ? ` (${(targetFcst.primary - thresholdFt >= 0 ? "+" : "")}${(targetFcst.primary - thresholdFt).toFixed(2)} ft vs ${thresholdFt} ft threshold).`
-        : ".")
-    : " No official RFC forecast point matched the target window; using observed hydrograph trend.";
+    ? ` The official NOAA River Forecast Center forecast series (issued ${forecast?.issuedTime ?? "latest"}) lists ${String(targetFcst.primary)} ${forecast?.primaryUnits ?? "ft"} for ${targetFcst.validTime}.`
+    : " The official NOAA River Forecast Center forecast series has no point near the market's target time.";
+  const thresholdClause =
+    thresholdFt !== undefined ? ` The market's stated threshold is ${thresholdFt} ft.` : "";
 
-  const trendClause =
-    delta24h !== undefined && obs24hAgo
-      ? ` Over the prior 24h (from ${obs24hAgo.primary.toFixed(2)} ft at ${obs24hAgo.validTime}), stage changed by ${delta24h >= 0 ? "+" : ""}${delta24h.toFixed(2)} ft.`
-      : "";
-
-  const summary = `NOAA NWPS gauge ${gaugeId} observed stage is ${latestObs.primary.toFixed(2)} ft at ${latestObs.validTime}${
-    targetFcst ? `, with official RFC forecast ${targetFcst.primary.toFixed(2)} ft for ${targetFcst.validTime}` : ""
+  const summary = `NOAA NWPS gauge ${gaugeId} observed stage is ${obsText} ${observedUnits} at ${latestObs.validTime}${
+    targetFcst ? `, with official RFC forecast ${String(targetFcst.primary)} ft for ${targetFcst.validTime}` : ""
   }.`;
 
   const note =
-    `As of ${factDate} (${observedAt}): Official NOAA National Water Prediction Service (NWPS) stageflow telemetry for gauge ${gaugeId} ` +
-    `reports an observed river stage of ${latestObs.primary.toFixed(2)} ft` +
-    (latestObs.secondary && latestObs.secondary > 0 ? ` (flow ${latestObs.secondary.toFixed(1)} ${body.observed?.secondaryUnits ?? "kcfs"})` : "") +
-    `.${trendClause}${forecastClause}`;
+    `As of ${factDate} (${observedAt}): The NOAA National Water Prediction Service gauge record for ${gaugeId}` +
+    (gauge.name ? ` (${gauge.name})` : "") +
+    ` reports an observed stage of ${obsText} ${observedUnits} valid ${latestObs.validTime}` +
+    (latestObs.secondary && latestObs.secondary > 0
+      ? ` (flow ${String(latestObs.secondary)} ${observedSecondaryUnits})`
+      : "") +
+    `.${forecastClause}${thresholdClause}`;
 
-  const links = [apiUrl, publicGaugeUrl];
+  const links = targetFcst ? [gaugeUrl, forecastUrl] : [gaugeUrl];
   const factFingerprint = computeFactFingerprint({
     marketAddress: market.address,
     direction,
