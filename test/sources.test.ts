@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { extractIcaoCode } from "../src/sources/aviation-weather.js";
+import { extractIcaoCode, extractTargetHourUtc } from "../src/sources/aviation-weather.js";
 import { mineEvidenceForMarket } from "../src/sources/index.js";
+import { parseGitHubReleasesAtom } from "../src/sources/software-releases.js";
 import type { CompetitionMarket } from "../src/types.js";
 
 const NOW = Date.parse("2026-12-07T04:00:00Z");
@@ -420,5 +421,153 @@ describe("multi-source evidence adapters", () => {
     expect(cand?.note).toContain("v1.38.0-rc.0");
     expect(cand?.note).toContain("Target v1.38.0-rc.1");
     expect(cand?.direction).toBe("NEUTRAL");
+  });
+
+  it("falls back from GitHub 403 rate limit to releases.atom + PyPI JSON without touching HTML /releases", async () => {
+    const market: CompetitionMarket = {
+      address: "0x59e06230f8d86b1b0e35c87330c479012f2137b2",
+      question: "Will huggingface/transformers publish a GitHub release (not pre-release) tagged v5.28.0 or later by Dec 12, 2026 16:00 UTC?",
+      category: "releases_standards",
+      status: "open",
+      odds: { yes: 0.547, no: 0.453 },
+      evidenceCutoffAt: "2026-12-11T16:00:00Z",
+      dataSources: ["https://github.com/huggingface/transformers/releases"],
+    };
+
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Release v5.27.0</title>
+    <updated>2026-12-07T17:05:26Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/huggingface/transformers/releases/tag/v5.27.0"/>
+  </entry>
+  <entry>
+    <title>Release v5.26.0</title>
+    <updated>2026-12-04T12:19:57Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/huggingface/transformers/releases/tag/v5.26.0"/>
+  </entry>
+  <entry>
+    <title>Release v5.25.0</title>
+    <updated>2026-12-01T18:05:19Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/huggingface/transformers/releases/tag/v5.25.0"/>
+  </entry>
+</feed>`;
+
+    expect(parseGitHubReleasesAtom(atomXml, "huggingface/transformers")).toHaveLength(3);
+
+    const calledUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes("api.github.com")) {
+        expect(url).toContain("per_page=10");
+        return jsonResponse({ message: "API rate limit exceeded" }, 403);
+      }
+      if (url.endsWith("/releases.atom")) {
+        return new Response(atomXml, { status: 200, headers: { "content-type": "application/atom+xml" } });
+      }
+      if (url === "https://pypi.org/pypi/transformers/json") {
+        return jsonResponse({
+          info: { version: "5.27.0" },
+          releases: {
+            "5.27.0": [{ upload_time_iso_8601: "2026-12-07T17:05:09Z" }],
+            "5.26.0": [{ upload_time_iso_8601: "2026-12-04T02:08:47Z" }],
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const nowDec11 = Date.parse("2026-12-11T05:00:00Z");
+    const cand = await mineEvidenceForMarket(market, { fetchFn: mockFetch, nowMs: nowDec11 });
+    expect(cand).not.toBeNull();
+    expect(calledUrls.some((u) => u.endsWith("/releases"))).toBe(false);
+    expect(calledUrls).toContain("https://pypi.org/pypi/transformers/json");
+    expect(cand?.note).toContain("v5.27.0");
+    expect(cand?.note).toContain('PyPI JSON (transformers) confirms latest="5.27.0"');
+    expect(cand?.links).toContain("https://pypi.org/pypi/transformers/json");
+    expect(cand?.links).toContain("https://github.com/huggingface/transformers/releases.atom");
+    expect(cand?.direction).toBe("NEUTRAL"); // 3.5 days since v5.27.0 vs ~3.0 day recent minor cadence
+  });
+
+  it("falls back directly to PyPI JSON when both GitHub API and Atom fail", async () => {
+    const market: CompetitionMarket = {
+      address: "0x59e06230f8d86b1b0e35c87330c479012f2137b2",
+      question: "Will huggingface/transformers publish a GitHub release (not pre-release) tagged v5.28.0 or later by Dec 12, 2026 16:00 UTC?",
+      category: "releases_standards",
+      status: "open",
+      odds: { yes: 0.547, no: 0.453 },
+      evidenceCutoffAt: "2026-12-11T16:00:00Z",
+      dataSources: ["https://github.com/huggingface/transformers/releases"],
+    };
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("api.github.com") || url.endsWith("/releases.atom")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (url === "https://pypi.org/pypi/transformers/json") {
+        return jsonResponse({
+          info: { version: "5.28.0" },
+          releases: {
+            "5.28.0": [{ upload_time_iso_8601: "2026-12-11T14:15:00Z" }],
+            "5.27.0": [{ upload_time_iso_8601: "2026-12-07T17:05:09Z" }],
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const cand = await mineEvidenceForMarket(market, { fetchFn: mockFetch, nowMs: Date.parse("2026-12-11T14:30:00Z") });
+    expect(cand).not.toBeNull();
+    expect(cand?.direction).toBe("YES");
+    expect(cand?.note).toContain("published (v5.28.0)");
+  });
+
+  it("extracts exact target UTC hour for METAR markets and computes multi-model NWP median", async () => {
+    const market: CompetitionMarket = {
+      address: "0xd373c7b5ca850f5411146d394e777558c2167695",
+      question: "Will the Tokyo Haneda (RJTT) METAR timed 03:00 UTC on Dec 13, 2026 report a temperature of 11°C or higher?",
+      category: "weather_energy_crops",
+      status: "open",
+      odds: { yes: 0.43, no: 0.57 },
+      evidenceCutoffAt: "2026-12-11T16:00:00Z",
+      dataSources: ["https://aviationweather.gov/data/metar/?decoded=1&ids=RJTT"],
+    };
+
+    expect(extractTargetHourUtc(market.question)).toBe("03:00");
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("aviationweather.gov")) {
+        return jsonResponse([
+          {
+            icaoId: "RJTT",
+            reportTime: "2026-12-11T04:30:00Z",
+            temp: 12,
+            dewp: 8,
+            rawOb: "METAR RJTT 110430Z 07004KT 9999 12/08 Q1016",
+            lat: 35.5523,
+            lon: 139.7797,
+          },
+        ]);
+      }
+      return jsonResponse({
+        hourly: {
+          time: ["2026-12-13T03:00", "2026-12-13T12:00"],
+          temperature_2m_ecmwf_ifs025: [9.3, 6.1],
+          temperature_2m_gfs_seamless: [11.4, 7.2],
+          temperature_2m_icon_seamless: [11.4, 7.0],
+          temperature_2m_gem_seamless: [7.2, 5.5],
+        },
+      });
+    };
+
+    const cand = await mineEvidenceForMarket(market, { fetchFn: mockFetch, nowMs: Date.parse("2026-12-11T05:00:00Z") });
+    expect(cand).not.toBeNull();
+    expect(cand?.adapter).toBe("aviation-weather");
+    expect(cand?.note).toContain("2026-12-13 03:00 UTC");
+    expect(cand?.note).toContain("10.3°C"); // median of [7.2, 9.3, 11.4, 11.4] = 10.35 -> 10.3°C in V8 toFixed(1)
+    expect(cand?.direction).toBe("NO");
   });
 });

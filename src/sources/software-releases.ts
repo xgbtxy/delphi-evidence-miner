@@ -22,6 +22,82 @@ interface GitHubReleaseRow {
   draft?: boolean;
 }
 
+const GITHUB_TO_PYPI_MAP: Readonly<Record<string, string>> = {
+  "huggingface/transformers": "transformers",
+  "vllm-project/vllm": "vllm",
+  "pytorch/pytorch": "torch",
+  "scikit-learn/scikit-learn": "scikit-learn",
+  "pandas-dev/pandas": "pandas",
+};
+
+export function parseGitHubReleasesAtom(xml: string, repo?: string): GitHubReleaseRow[] {
+  const rows: GitHubReleaseRow[] = [];
+  for (const m of xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) {
+    const block = m[1] ?? "";
+    const title = block.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? "";
+    const updated = block.match(/<updated>\s*([^<]+?)\s*<\/updated>/i)?.[1]?.trim();
+    const hrefMatch = block.match(/<link[^>]+href="([^"]+)"/i);
+    const htmlUrl = hrefMatch?.[1]?.trim();
+    const tagFromHref = htmlUrl?.match(/\/releases\/tag\/([^/?#]+)/i)?.[1];
+    const tag = tagFromHref ? decodeURIComponent(tagFromHref) : title.match(/(v?\d+\.\d+\.\d+(?:[-+._][A-Za-z0-9.-]+)?)/i)?.[1];
+    if (!tag) continue;
+    const isPre =
+      parsePrerelease(tag) !== null ||
+      /\b(pre-?release|alpha|beta|rc)\b/i.test(title) ||
+      /\d+\.\d+\.\d+[-.]?(?:a|b|rc|dev)\d+/i.test(tag);
+    rows.push({
+      tag_name: tag,
+      name: title || tag,
+      published_at: updated,
+      html_url: htmlUrl ?? (repo ? `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}` : undefined),
+      prerelease: isPre,
+      draft: false,
+    });
+  }
+  return rows;
+}
+
+interface PypiProjectJson {
+  info?: {
+    version?: string;
+  };
+  releases?: Record<string, Array<{ upload_time_iso_8601?: string; yanked?: boolean }>>;
+}
+
+function parsePypiProjectReleases(data: PypiProjectJson, pkg: string): { latestVersion: string; rows: GitHubReleaseRow[] } | null {
+  if (!data || typeof data !== "object" || Array.isArray(data) || typeof data.info?.version !== "string") {
+    return null;
+  }
+  const latestVersion = data.info.version;
+  const rows: GitHubReleaseRow[] = [];
+  for (const [ver, files] of Object.entries(data.releases ?? {})) {
+    if (!parseSemver(ver)) continue;
+    const validFiles = Array.isArray(files) ? files.filter((f) => !f?.yanked) : [];
+    const uploadIso = validFiles[0]?.upload_time_iso_8601 ?? files?.[0]?.upload_time_iso_8601;
+    const isPre =
+      parsePrerelease(ver) !== null ||
+      /\d+\.\d+\.\d+(?:a|b|rc|\.dev|\.post)\d*/i.test(ver);
+    rows.push({
+      tag_name: `v${ver.replace(/^v/i, "")}`,
+      name: ver,
+      published_at: uploadIso,
+      html_url: `https://pypi.org/project/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}/`,
+      prerelease: isPre,
+      draft: false,
+    });
+  }
+  rows.sort((a, b) => {
+    const ta = a.published_at ? Date.parse(a.published_at) : 0;
+    const tb = b.published_at ? Date.parse(b.published_at) : 0;
+    if (Number.isFinite(tb) && Number.isFinite(ta) && tb !== ta) return tb - ta;
+    const sa = parseSemver(a.tag_name);
+    const sb = parseSemver(b.tag_name);
+    if (sa && sb) return compareSemver(sb, sa);
+    return 0;
+  });
+  return rows.length > 0 ? { latestVersion, rows: rows.slice(0, 15) } : null;
+}
+
 export interface DrupalReleaseRow {
   version: string;
   semver: [number, number, number];
@@ -375,19 +451,87 @@ async function mineGitHubRelease(
   const targetPre = parsePrerelease(market.question);
 
   const repo = repoMatch[1];
-  const apiUrl = `https://api.github.com/repos/${repo}/releases?per_page=5`;
-  const htmlUrl = `https://github.com/${repo}/releases`;
+  const apiUrl = `https://api.github.com/repos/${repo}/releases?per_page=10`;
+  const atomUrl = `https://github.com/${repo}/releases.atom`;
+  const pypiPkg = GITHUB_TO_PYPI_MAP[repo.toLowerCase()];
+  const pypiJsonUrl = pypiPkg ? `https://pypi.org/pypi/${encodeURIComponent(pypiPkg)}/json` : undefined;
 
-  const res = await ctx.fetchFn(apiUrl, {
-    headers: {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "delphi-evidence-miner/0.1.0",
-    },
-    signal: AbortSignal.timeout(ctx.timeoutMs),
-  });
-  if (!res.ok) return null;
-  const rows = (await res.json()) as GitHubReleaseRow[];
-  if (!Array.isArray(rows) || rows.length === 0) return null;
+  let rows: GitHubReleaseRow[] = [];
+  let sourceLabel = "GitHub Releases API";
+  let primaryFeedUrl = apiUrl;
+
+  try {
+    const res = await ctx.fetchFn(apiUrl, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "delphi-evidence-miner/0.1.0",
+      },
+      signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 6500)),
+    });
+    if (res.ok) {
+      const parsed = (await res.json()) as GitHubReleaseRow[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        rows = parsed;
+      }
+    }
+  } catch {
+    // Fall back to GitHub releases Atom feed or PyPI JSON below
+  }
+
+  if (rows.length === 0) {
+    try {
+      const atomRes = await ctx.fetchFn(atomUrl, {
+        headers: {
+          Accept: "application/atom+xml, application/xml, text/xml;q=0.9",
+          "User-Agent": "delphi-evidence-miner/0.1.0",
+        },
+        signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 7500)),
+      });
+      if (atomRes.ok) {
+        const contentType = atomRes.headers.get("content-type") ?? "";
+        const bodyText = await atomRes.text();
+        if (contentType.includes("json") || bodyText.trim().startsWith("[")) {
+          const parsed = JSON.parse(bodyText) as GitHubReleaseRow[];
+          if (Array.isArray(parsed) && parsed.length > 0) rows = parsed;
+        } else {
+          const parsedAtom = parseGitHubReleasesAtom(bodyText, repo);
+          if (parsedAtom.length > 0) {
+            rows = parsedAtom;
+            sourceLabel = "GitHub Releases Atom feed";
+            primaryFeedUrl = atomUrl;
+          }
+        }
+      }
+    } catch {
+      // Continue to PyPI JSON fallback if mapped
+    }
+  }
+
+  let pypiCrossCheck: { latestVersion: string; rows: GitHubReleaseRow[] } | null = null;
+  if (pypiPkg && pypiJsonUrl) {
+    try {
+      const pypiRes = await ctx.fetchFn(pypiJsonUrl, {
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "delphi-evidence-miner/0.1.0",
+        },
+        signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 6500)),
+      });
+      if (pypiRes.ok) {
+        const pypiData = (await pypiRes.json()) as PypiProjectJson;
+        pypiCrossCheck = parsePypiProjectReleases(pypiData, pypiPkg);
+      }
+    } catch {
+      // Optional cross-check/fallback
+    }
+  }
+
+  if (rows.length === 0 && pypiCrossCheck) {
+    rows = pypiCrossCheck.rows;
+    sourceLabel = `PyPI JSON API (${pypiPkg})`;
+    primaryFeedUrl = pypiJsonUrl!;
+  }
+  if (rows.length === 0) return null;
 
   const eligible = rows
     .filter((r) => !r.draft && (targetPre !== null || !r.prerelease))
@@ -408,20 +552,27 @@ async function mineGitHubRelease(
   });
   const latest = pool[0]!;
 
-  // Compute recent same-minor release cadence when multiple historical releases exist
+  // Compute recent same-minor cadence, or minor-to-minor (.0) cadence when targeting a new minor release
   let avgIntervalDays: number | undefined;
-  if (sameMinor.length >= 2) {
+  let recentMinorCadenceDays: number | undefined;
+  const computeAvgIntervals = (items: typeof eligible, limit = 4): number | undefined => {
+    if (items.length < 2) return undefined;
     const diffs: number[] = [];
-    for (let i = 0; i < Math.min(4, sameMinor.length - 1); i++) {
-      const d1 = sameMinor[i]!.row.published_at ? Date.parse(sameMinor[i]!.row.published_at!) : NaN;
-      const d2 = sameMinor[i + 1]!.row.published_at ? Date.parse(sameMinor[i + 1]!.row.published_at!) : NaN;
+    for (let i = 0; i < Math.min(limit, items.length - 1); i++) {
+      const d1 = items[i]!.row.published_at ? Date.parse(items[i]!.row.published_at!) : NaN;
+      const d2 = items[i + 1]!.row.published_at ? Date.parse(items[i + 1]!.row.published_at!) : NaN;
       if (Number.isFinite(d1) && Number.isFinite(d2) && d1 > d2) {
         diffs.push((d1 - d2) / 86_400_000);
       }
     }
-    if (diffs.length > 0) {
-      avgIntervalDays = Number((diffs.reduce((s, d) => s + d, 0) / diffs.length).toFixed(1));
-    }
+    return diffs.length > 0 ? Number((diffs.reduce((s, d) => s + d, 0) / diffs.length).toFixed(1)) : undefined;
+  };
+  if (sameMinor.length >= 2) {
+    avgIntervalDays = computeAvgIntervals(sameMinor);
+  } else if (targetVer[2] === 0) {
+    const minorReleases = eligible.filter((x) => !x.row.prerelease && x.semver[2] === 0);
+    avgIntervalDays = computeAvgIntervals(minorReleases);
+    recentMinorCadenceDays = computeAvgIntervals(minorReleases, 2);
   }
 
   const nowIso = new Date(ctx.nowMs).toISOString();
@@ -431,10 +582,17 @@ async function mineGitHubRelease(
     ? Number(Math.max(0, (ctx.nowMs - Date.parse(latest.row.published_at)) / 86_400_000).toFixed(1))
     : undefined;
 
-  const direction: EvidenceDirection = matching ? "YES" : targetPre ? "NEUTRAL" : "NO";
+  const isNearExpectedMinorRelease =
+    !matching &&
+    !targetPre &&
+    recentMinorCadenceDays !== undefined &&
+    daysSinceLatest !== undefined &&
+    daysSinceLatest >= recentMinorCadenceDays * 0.85;
+
+  const direction: EvidenceDirection = matching ? "YES" : targetPre || isNearExpectedMinorRelease ? "NEUTRAL" : "NO";
   const impliedYesProbability = matching
     ? 0.98
-    : targetPre
+    : targetPre || isNearExpectedMinorRelease
       ? 0.5
       : avgIntervalDays !== undefined && daysSinceLatest !== undefined && daysSinceLatest < avgIntervalDays * 0.55
         ? 0.24
@@ -446,22 +604,34 @@ async function mineGitHubRelease(
       : 0.72;
 
   const releaseKind = targetPre ? "release/prerelease" : "stable release";
+  const pypiNote = pypiCrossCheck
+    ? ` PyPI JSON (${pypiPkg}) confirms latest="${pypiCrossCheck.latestVersion}".`
+    : "";
   const summary = matching
     ? `GitHub ${repo} published ${matching.row.tag_name} on ${matching.row.published_at ?? factDate}, satisfying ${targetLabel}.`
-    : `GitHub ${repo} latest ${releaseKind} is ${latest.row.tag_name} (${latest.row.published_at ?? "unknown date"}); ${targetLabel} is not yet published.`;
+    : `${sourceLabel} for ${repo} shows latest ${releaseKind} ${latest.row.tag_name} (${latest.row.published_at ?? "unknown date"}); ${targetLabel} is not yet published.`;
+
+  const cadenceNote =
+    avgIntervalDays !== undefined
+      ? sameMinor.length >= 2
+        ? ` Recent v${targetVer[0]}.${targetVer[1]}.x releases averaged ${avgIntervalDays} days between tags.`
+        : ` Recent minor (.0) releases averaged ${avgIntervalDays} days apart` +
+          (recentMinorCadenceDays !== undefined ? ` (last 2 transitions avg ${recentMinorCadenceDays} days).` : ".")
+      : "";
 
   const note =
-    `As of ${factDate} (${nowIso}): Official GitHub Releases API for ${repo} shows latest ${releaseKind} ` +
+    `As of ${factDate} (${nowIso}): Official ${sourceLabel} for ${repo} shows latest ${releaseKind} ` +
     `${latest.row.tag_name} published at ${latest.row.published_at ?? "unknown"}` +
     (daysSinceLatest !== undefined ? ` (${daysSinceLatest} days ago).` : ".") +
     ` Target ${targetLabel} is ${matching ? `published (${matching.row.tag_name})` : "not yet present in releases"}.` +
-    (avgIntervalDays !== undefined
-      ? ` Recent v${targetVer[0]}.${targetVer[1]}.x releases averaged ${avgIntervalDays} days between tags.`
-      : "");
+    pypiNote +
+    cadenceNote;
 
-  const links = [matching?.row.html_url ?? latest.row.html_url ?? htmlUrl, htmlUrl].filter(
-    (v, idx, arr) => arr.indexOf(v) === idx,
-  );
+  // Prefer fast, reliable non-HTML endpoints (PyPI JSON / releases.atom / exact release tag URL) so verifier never stalls on heavy /releases HTML.
+  const candidateLinks = pypiCrossCheck && pypiJsonUrl
+    ? [pypiJsonUrl, primaryFeedUrl !== apiUrl ? primaryFeedUrl : atomUrl]
+    : [matching?.row.html_url ?? latest.row.html_url ?? atomUrl, primaryFeedUrl !== apiUrl ? primaryFeedUrl : atomUrl];
+  const links = candidateLinks.filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx);
 
   const dataPoints: QuantDataPoint[] = [
     {
@@ -469,9 +639,18 @@ async function mineGitHubRelease(
       value: latest.row.tag_name,
       threshold: targetLabel,
       observedAt: latest.row.published_at ?? nowIso,
-      sourceUrl: htmlUrl,
+      sourceUrl: primaryFeedUrl,
     },
   ];
+  if (pypiCrossCheck && pypiJsonUrl) {
+    dataPoints.push({
+      label: `PyPI ${pypiPkg} latest version`,
+      value: pypiCrossCheck.latestVersion,
+      threshold: targetLabel,
+      observedAt: nowIso,
+      sourceUrl: pypiJsonUrl,
+    });
+  }
   if (daysSinceLatest !== undefined) {
     dataPoints.push({
       derived: true,
@@ -479,17 +658,17 @@ async function mineGitHubRelease(
       value: daysSinceLatest,
       unit: "days",
       observedAt: nowIso,
-      sourceUrl: htmlUrl,
+      sourceUrl: primaryFeedUrl,
     });
   }
   if (avgIntervalDays !== undefined) {
     dataPoints.push({
       derived: true,
-      label: `Recent ${repo} v${targetVer[0]}.${targetVer[1]}.x release cadence`,
+      label: `Recent ${repo} release cadence`,
       value: avgIntervalDays,
       unit: "days",
       observedAt: nowIso,
-      sourceUrl: htmlUrl,
+      sourceUrl: primaryFeedUrl,
     });
   }
 

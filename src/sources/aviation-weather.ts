@@ -18,8 +18,16 @@ interface MetarEntry {
 interface OpenMeteoResponse {
   hourly?: {
     time: string[];
-    temperature_2m: number[];
+    temperature_2m?: number[];
+    [key: string]: unknown;
   };
+}
+
+const MULTI_MODEL_LIST = "ecmwf_ifs025,gfs_seamless,icon_seamless,gem_seamless";
+
+export function extractTargetHourUtc(question: string): string {
+  const m = question.match(/\b([01]\d|2[0-3]):00\s*UTC\b/i);
+  return m?.[1] ? `${m[1]}:00` : "12:00";
 }
 
 interface MetNorwayResponse {
@@ -95,29 +103,54 @@ export async function mineAviationWeatherEvidence(
     : new Date((latest.obsTime ?? Math.floor(ctx.nowMs / 1000)) * 1000).toISOString();
   const factDate = observedAt.slice(0, 10);
 
-  // Pull NWP hourly temperature forecast at station coordinates for target 12:00 UTC if coordinates are present
+  // Pull NWP hourly temperature forecast at station coordinates for target UTC hour (default 12:00 UTC)
   const targetDate = extractTargetDateIso(market.question);
+  const targetHour = extractTargetHourUtc(market.question);
   let forecastTempC: number | undefined;
   let forecastSourceUrl: string | undefined;
   let forecastProviderLabel = "Open-Meteo NWP";
+  let modelSpreadDetail = "";
 
   if (typeof latest.lat === "number" && typeof latest.lon === "number" && targetDate) {
     const openMeteoUrl =
       `https://api.open-meteo.com/v1/forecast?latitude=${latest.lat.toFixed(4)}&longitude=${latest.lon.toFixed(4)}` +
-      `&hourly=temperature_2m&timezone=UTC&forecast_days=5`;
+      `&hourly=temperature_2m&timezone=UTC&forecast_days=5&models=${MULTI_MODEL_LIST}`;
     try {
       const omRes = await ctx.fetchFn(openMeteoUrl, {
         headers: { Accept: "application/json", "User-Agent": "delphi-evidence-miner/0.1.0" },
-        signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 4500)),
+        signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 5000)),
       });
       if (omRes.ok) {
         const om = (await omRes.json()) as OpenMeteoResponse;
-        const targetStamp = `${targetDate}T12:00`;
-        const idx = om.hourly?.time.findIndex((t) => t === targetStamp) ?? -1;
-        if (idx >= 0 && typeof om.hourly?.temperature_2m[idx] === "number") {
-          forecastTempC = om.hourly.temperature_2m[idx];
-          forecastSourceUrl = openMeteoUrl;
-          forecastProviderLabel = "Open-Meteo NWP ensemble gridpoint";
+        const targetStamp = `${targetDate}T${targetHour}`;
+        const idx = om.hourly?.time?.findIndex((t) => t === targetStamp) ?? -1;
+        if (idx >= 0 && om.hourly) {
+          const modelReadings: Array<{ name: string; temp: number }> = [];
+          for (const [key, val] of Object.entries(om.hourly)) {
+            if (!key.startsWith("temperature_2m") || !Array.isArray(val)) continue;
+            const v = val[idx];
+            if (typeof v === "number" && Number.isFinite(v)) {
+              const shortName =
+                key === "temperature_2m"
+                  ? "best_match"
+                  : key.replace(/^temperature_2m_/, "").replace(/_ifs025|_seamless/g, "");
+              modelReadings.push({ name: shortName, temp: v });
+            }
+          }
+          if (modelReadings.length > 0) {
+            const sorted = [...modelReadings].sort((a, b) => a.temp - b.temp);
+            const mid = Math.floor(sorted.length / 2);
+            forecastTempC =
+              sorted.length % 2 === 1
+                ? sorted[mid]!.temp
+                : Number(((sorted[mid - 1]!.temp + sorted[mid]!.temp) / 2).toFixed(2));
+            forecastSourceUrl = openMeteoUrl;
+            forecastProviderLabel =
+              modelReadings.length > 1 ? "Open-Meteo multi-model NWP median" : "Open-Meteo NWP ensemble gridpoint";
+            if (modelReadings.length > 1) {
+              modelSpreadDetail = ` (${modelReadings.map((r) => `${r.name}=${r.temp.toFixed(1)}°C`).join(", ")})`;
+            }
+          }
         }
       }
     } catch {
@@ -136,7 +169,7 @@ export async function mineAviationWeatherEvidence(
         });
         if (metRes.ok) {
           const met = (await metRes.json()) as MetNorwayResponse;
-          const targetStamp = `${targetDate}T12:00:00Z`;
+          const targetStamp = `${targetDate}T${targetHour}:00Z`;
           const row = met.properties?.timeseries?.find((entry) => entry.time === targetStamp);
           const airTemp = row?.data?.instant?.details?.air_temperature;
           if (typeof airTemp === "number" && Number.isFinite(airTemp)) {
@@ -158,7 +191,8 @@ export async function mineAviationWeatherEvidence(
 
   if (thresholdC !== undefined) {
     const margin = evalTemp - thresholdC;
-    const meetsYes = isLowerQuestion ? evalTemp <= thresholdC : evalTemp > thresholdC;
+    const isInclusiveHigher = /\b(or higher|or above|at least|≥|>=)\b/i.test(market.question);
+    const meetsYes = isLowerQuestion ? evalTemp <= thresholdC : isInclusiveHigher ? evalTemp >= thresholdC : evalTemp > thresholdC;
     direction = meetsYes ? "YES" : "NO";
     const probYes = isLowerQuestion
       ? 1 / (1 + Math.exp((evalTemp - thresholdC) * 0.7))
@@ -190,7 +224,7 @@ export async function mineAviationWeatherEvidence(
   }
   if (forecastTempC !== undefined && forecastSourceUrl && targetDate) {
     dataPoints.push({
-      label: `${forecastProviderLabel} forecast for ${icao} at ${targetDate} 12:00 UTC`,
+      label: `${forecastProviderLabel} forecast for ${icao} at ${targetDate} ${targetHour} UTC`,
       value: forecastTempC,
       unit: "°C",
       threshold: thresholdC,
@@ -201,12 +235,12 @@ export async function mineAviationWeatherEvidence(
 
   const fcstSentence =
     forecastTempC !== undefined && targetDate
-      ? ` ${forecastProviderLabel} at station coordinates (${latest.lat?.toFixed(2)}, ${latest.lon?.toFixed(2)}) forecasts ${forecastTempC.toFixed(1)}°C for ${targetDate} 12:00 UTC` +
+      ? ` ${forecastProviderLabel} at station coordinates (${latest.lat?.toFixed(2)}, ${latest.lon?.toFixed(2)}) forecasts ${forecastTempC.toFixed(1)}°C${modelSpreadDetail} for ${targetDate} ${targetHour} UTC` +
         (thresholdC !== undefined ? ` (threshold: ${thresholdC}°C).` : ".")
       : "";
 
   const summary = `AviationWeather METAR for ${icao} reports ${latest.temp}°C at ${observedAt}${
-    forecastTempC !== undefined && targetDate ? `; NWP forecast for ${targetDate} 12:00 UTC is ${forecastTempC.toFixed(1)}°C` : ""
+    forecastTempC !== undefined && targetDate ? `; NWP forecast for ${targetDate} ${targetHour} UTC is ${forecastTempC.toFixed(1)}°C` : ""
   }.`;
 
   const note =
